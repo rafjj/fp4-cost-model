@@ -1,0 +1,173 @@
+"""Kernel family C: block-scaled FP4 GEMM, C[M, N] = A[M, K] @ B[N, K]^T (the "TN" layout).
+
+Built on ``tl.dot_scaled``. On sm_120 this must lower to the warp-level
+``mma.sync ... block_scale`` instructions; if Triton cannot, it silently
+*emulates* by upcasting to BF16 (see the dot_scaled docstring). Always run
+``scripts/check_native_path.py`` before trusting any timing from this kernel.
+
+Knobs exposed (``GemmConfig``):
+  BLOCK_M, BLOCK_N  output tile
+  BLOCK_K           logical K elements per main-loop iteration
+  GROUP_M           tile swizzle for L2 reuse (1 = row-major tile order)
+  num_warps, num_stages
+
+Inputs follow ``fp4cost.reference.QTensor``: packed [rows, K/2] uint8 codes and
+[rows, K/G] scales (uint8 E8M0 for mxfp4, float8_e4m3fn for nvfp4). For nvfp4
+the two FP32 tensor scales are folded into one ``alpha`` applied in the epilogue.
+
+TODO (from the plan): split-K, persistent scheduling, a CUTLASS sm_120 backend
+for comparison, and fusing the quantizer into the A-operand prologue.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from dataclasses import asdict, dataclass
+
+import torch
+import triton
+import triton.language as tl
+
+from ..reference import QTensor
+
+
+@dataclass(frozen=True)
+class GemmConfig:
+    BLOCK_M: int
+    BLOCK_N: int
+    BLOCK_K: int
+    GROUP_M: int
+    num_warps: int
+    num_stages: int
+
+    def as_dict(self):
+        return asdict(self)
+
+    def key(self) -> str:
+        return (f"m{self.BLOCK_M}_n{self.BLOCK_N}_k{self.BLOCK_K}_g{self.GROUP_M}"
+                f"_w{self.num_warps}_s{self.num_stages}")
+
+    def smem_bytes(self, group: int) -> int:
+        """Rough shared-memory estimate per CTA: pipelined A/B tiles + their scales."""
+        per_stage = (self.BLOCK_M + self.BLOCK_N) * (self.BLOCK_K // 2 + self.BLOCK_K // group)
+        return per_stage * self.num_stages
+
+
+# sm_120 opt-in shared memory per block is ~99 KB (vs ~227 KB on sm_100).
+# Configs above this are pruned up front; the harness still records any that fail to compile.
+SM120_SMEM_LIMIT = 99 * 1024
+
+
+def gemm_config_space(group: int = 32, smem_limit: int = SM120_SMEM_LIMIT) -> list[GemmConfig]:
+    out = []
+    for bm, bn, bk, gm, w, st in itertools.product(
+        [16, 32, 64, 128], [32, 64, 128, 256], [64, 128, 256], [1, 8], [4, 8], [2, 3, 4]
+    ):
+        c = GemmConfig(bm, bn, bk, gm, w, st)
+        if c.smem_bytes(group) > smem_limit:
+            continue
+        if bm * bn > 128 * 128 and w < 8:  # big tiles need more warps to hold the accumulator
+            continue
+        out.append(c)
+    return out
+
+
+DEFAULT_GEMM_CONFIG = GemmConfig(BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, GROUP_M=8, num_warps=8, num_stages=3)
+
+
+@triton.jit
+def _block_scaled_gemm_kernel(
+    a_ptr, b_ptr, sa_ptr, sb_ptr, c_ptr, alpha_ptr,
+    M, N, K,
+    stride_am, stride_bn, stride_sam, stride_sbn, stride_cm,
+    GROUP: tl.constexpr,
+    HAS_ALPHA: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    # ---- tile swizzle: GROUP_M rows of tiles are walked column by column for L2 reuse
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(M, BLOCK_M)
+    num_n = tl.cdiv(N, BLOCK_N)
+    tiles_per_group = GROUP_M * num_n
+    group_id = pid // tiles_per_group
+    first_m = group_id * GROUP_M
+    group_rows = min(num_m - first_m, GROUP_M)
+    pid_m = first_m + (pid % tiles_per_group) % group_rows
+    pid_n = (pid % tiles_per_group) // group_rows
+
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rkp = tl.arange(0, BLOCK_K // 2)        # packed bytes along K
+    rks = tl.arange(0, BLOCK_K // GROUP)    # scales along K
+
+    a_ptrs = a_ptr + rm[:, None] * stride_am + rkp[None, :]
+    b_ptrs = b_ptr + rn[:, None] * stride_bn + rkp[None, :]
+    sa_ptrs = sa_ptr + rm[:, None] * stride_sam + rks[None, :]
+    sb_ptrs = sb_ptr + rn[:, None] * stride_sbn + rks[None, :]
+    m_mask = rm[:, None] < M
+    n_mask = rn[:, None] < N
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for _ in range(0, tl.cdiv(K, BLOCK_K)):
+        a = tl.load(a_ptrs, mask=m_mask, other=0)
+        b = tl.load(b_ptrs, mask=n_mask, other=0)
+        sa = tl.load(sa_ptrs, mask=m_mask, other=0)
+        sb = tl.load(sb_ptrs, mask=n_mask, other=0)
+        acc = tl.dot_scaled(a, sa, "e2m1", tl.trans(b), sb, "e2m1", acc)
+        a_ptrs += BLOCK_K // 2
+        b_ptrs += BLOCK_K // 2
+        sa_ptrs += BLOCK_K // GROUP
+        sb_ptrs += BLOCK_K // GROUP
+
+    if HAS_ALPHA:
+        acc = acc * tl.load(alpha_ptr)
+    c_ptrs = c_ptr + rm[:, None] * stride_cm + rn[None, :]
+    tl.store(c_ptrs, acc.to(tl.bfloat16), mask=m_mask & (rn[None, :] < N))
+
+
+def gemm_triton(a: QTensor, b: QTensor, config: GemmConfig = DEFAULT_GEMM_CONFIG, *, out=None, alpha=None):
+    """C = A @ B^T in BF16. Returns (C, compiled_kernel)."""
+    assert a.recipe.fmt == b.recipe.fmt, "mixed formats are out of scope"
+    m, k = a.shape
+    n, kb = b.shape
+    assert k == kb and k % config.BLOCK_K == 0, f"K={k} must be a multiple of BLOCK_K={config.BLOCK_K}"
+    g = a.recipe.group
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=a.packed.device)
+    is_nv = a.recipe.fmt == "nvfp4"
+    if is_nv and alpha is None:
+        alpha = (1.0 / (a.global_scale.float() * b.global_scale.float())).reshape(1)
+    alpha_arg = alpha if alpha is not None else out  # dummy pointer when unused
+
+    grid = (triton.cdiv(m, config.BLOCK_M) * triton.cdiv(n, config.BLOCK_N),)
+    compiled = _block_scaled_gemm_kernel[grid](
+        a.packed, b.packed, a.scales, b.scales, out, alpha_arg,
+        m, n, k,
+        a.packed.stride(0), b.packed.stride(0), a.scales.stride(0), b.scales.stride(0), out.stride(0),
+        GROUP=g,
+        HAS_ALPHA=int(is_nv),
+        BLOCK_M=config.BLOCK_M,
+        BLOCK_N=config.BLOCK_N,
+        BLOCK_K=config.BLOCK_K,
+        GROUP_M=config.GROUP_M,
+        num_warps=config.num_warps,
+        num_stages=config.num_stages,
+    )
+    return out, compiled
+
+
+def gemm_bytes_moved(m: int, n: int, k: int, group: int) -> int:
+    """Compulsory traffic: both packed operands + scales once, BF16 output once."""
+    return (m + n) * (k // 2 + k // group) + m * n * 2
+
+
+def gemm_flops(m: int, n: int, k: int) -> int:
+    return 2 * m * n * k
+
+
+def gemm_grid_size(m: int, n: int, config: GemmConfig) -> int:
+    return math.ceil(m / config.BLOCK_M) * math.ceil(n / config.BLOCK_N)

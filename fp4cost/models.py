@@ -1,0 +1,156 @@
+"""RQ2/RQ3 starter: config selection under a measurement budget, evaluated on unseen shapes.
+
+Protocol: leave-shapes-out cross-validation. For each held-out shape, a method
+proposes configs in order; we "measure" the first k (look up their true time)
+and keep the fastest. Regret = chosen / oracle - 1.
+
+Methods (the plan's trimmed baseline set):
+  static      best fixed config from the training shapes, 0 measurements
+  random      k random legal configs
+  gbdt        gradient-boosted trees on shape + knob features
+  gbdt_phys   the same, plus wave/byte/roofline features   <- the RQ2 ablation
+  wave        per-config linear model in wave terms, a simplified WaveTune-style
+              baseline (NOT a reproduction of the paper; extend it in week 6-7)
+
+All models predict log(latency) and only their ranking is used.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+from scipy.stats import kendalltau
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.model_selection import GroupKFold
+
+SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
+
+
+def _shape_cols(df):
+    return [c for c in SHAPE_COLS if c in df.columns and df[c].notna().any()]
+
+
+def _cfg_cols(df):
+    return [c for c in df.columns if c.startswith("cfg_")]
+
+
+def base_features(df: pd.DataFrame) -> pd.DataFrame:
+    cols = _shape_cols(df) + _cfg_cols(df)
+    return np.log2(df[cols].astype(float).clip(lower=1)).add_prefix("log2_")
+
+
+def physics_features(df: pd.DataFrame) -> pd.DataFrame:
+    f = base_features(df)
+    for c in ["G", "waves", "tail_ctas", "bytes", "flops"]:
+        if c in df:
+            f[f"log2_{c}"] = np.log2(df[c].astype(float).clip(lower=1))
+    for c in ["tail_util", "wave_eff", "occ_ctas_per_sm", "n_regs", "shared_bytes"]:
+        if c in df:
+            f[c] = df[c].astype(float)
+    if "bytes" in df and "G" in df:
+        f["log2_bytes_per_cta"] = np.log2((df["bytes"] / df["G"].clip(lower=1)).clip(lower=1))
+    return f
+
+
+class GBDT:
+    def __init__(self, physics: bool, seed: int = 0):
+        self.physics = physics
+        self.m = HistGradientBoostingRegressor(max_iter=400, learning_rate=0.05, max_leaf_nodes=31, random_state=seed)
+
+    def _x(self, df):
+        return (physics_features if self.physics else base_features)(df)
+
+    def fit(self, df):
+        self.m.fit(self._x(df), np.log(df["median_us"]))
+        return self
+
+    def predict(self, df):
+        return self.m.predict(self._x(df))
+
+
+class WaveModel:
+    """Per config c: t = a_c + b_c * waves + d_c * waves * work_per_cta, fit by least squares.
+
+    work_per_cta = flops/G for GEMM, bytes/G for the memory-bound quantizers.
+    Configs seen on fewer than 3 training shapes fall back to a pooled fit.
+    """
+
+    def _design(self, df):
+        work = (df["flops"] if df["flops"].astype(float).sum() > 0 else df["bytes"]).astype(float)
+        wpc = work / df["G"].clip(lower=1)
+        w = df["waves"].astype(float)
+        return np.column_stack([np.ones(len(df)), w, w * wpc / 1e6])
+
+    def fit(self, df):
+        self.coef = {}
+        x, y = self._design(df), df["median_us"].to_numpy()
+        self.pooled = np.linalg.lstsq(x, y, rcond=None)[0]
+        for cfg, idx in df.groupby("config").indices.items():
+            if len(idx) >= 3:
+                self.coef[cfg] = np.linalg.lstsq(x[idx], y[idx], rcond=None)[0]
+        return self
+
+    def predict(self, df):
+        x = self._design(df)
+        coefs = np.stack([self.coef.get(c, self.pooled) for c in df["config"]])
+        return np.log(np.clip((x * coefs).sum(1), 1e-3, None))
+
+
+def best_static(train: pd.DataFrame) -> str:
+    sc = _shape_cols(train)
+    t = train.pivot_table(index=sc, columns="config", values="median_us", aggfunc="min")
+    ratio = t.div(t.min(axis=1), axis=0)
+    full = ratio.columns[ratio.notna().all()]
+    cand = ratio[full] if len(full) else ratio
+    return np.log(cand).mean().idxmin()
+
+
+def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: int = 0) -> pd.DataFrame:
+    """Leave-shapes-out evaluation. Returns one row per (method, k) with mean/median/p90 regret and tau."""
+    df = df[df["status"] == "ok"].reset_index(drop=True)
+    sc = _shape_cols(df)
+    shape_id = df[sc].astype(str).agg("x".join, axis=1)
+    rng = np.random.default_rng(seed)
+    records = []
+
+    for train_idx, test_idx in GroupKFold(n_splits=folds).split(df, groups=shape_id):
+        train, test = df.iloc[train_idx], df.iloc[test_idx].copy()
+        static = best_static(train)
+        models = {"gbdt": GBDT(False, seed).fit(train), "gbdt_phys": GBDT(True, seed).fit(train),
+                  "wave": WaveModel().fit(train)}
+        preds = {name: pd.Series(m.predict(test), index=test.index) for name, m in models.items()}
+
+        for sid, g in test.groupby(shape_id.iloc[test_idx].values):
+            times = g["median_us"].to_numpy()
+            oracle = times.min()
+            st = g.loc[g["config"] == static, "median_us"]
+            st_time = st.iloc[0] if len(st) else np.nan
+            for k in budgets:
+                records.append({"method": "static", "k": k, "shape": sid, "regret": st_time / oracle - 1, "tau": np.nan})
+                pick = rng.choice(len(times), size=min(k, len(times)), replace=False)
+                records.append({"method": "random", "k": k, "shape": sid, "regret": times[pick].min() / oracle - 1,
+                                "tau": np.nan})
+                for name, p in preds.items():
+                    p_g = p.loc[g.index].to_numpy()
+                    top = np.argsort(p_g)[:k]
+                    tau = kendalltau(p_g, times).statistic if len(times) > 2 else np.nan
+                    records.append({"method": name, "k": k, "shape": sid,
+                                    "regret": times[top].min() / oracle - 1, "tau": tau})
+
+    r = pd.DataFrame(records)
+    out = r.groupby(["method", "k"]).agg(
+        regret_mean=("regret", "mean"),
+        regret_median=("regret", "median"),
+        regret_p90=("regret", lambda s: s.quantile(0.9)),
+        within_5pct=("regret", lambda s: (s <= 0.05).mean()),
+        tau_mean=("tau", "mean"),
+    ).reset_index()
+    return out
+
+
+def measurements_to_within(df_eval: pd.DataFrame, target: float = 0.05) -> pd.Series:
+    """Smallest budget k at which a method's median regret is <= target (per method)."""
+    ok = df_eval[df_eval["regret_median"] <= target]
+    return ok.groupby("method")["k"].min().reindex(df_eval["method"].unique()).fillna(math.inf)

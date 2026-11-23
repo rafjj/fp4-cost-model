@@ -1,0 +1,8 @@
+torch>=2.7          # first release with sm_120 kernels; use a CUDA 12.8+ build
+triton>=3.4         # recent block-scaled dot_scaled support
+numpy
+pandas
+scipy
+scikit-learn
+nvidia-ml-py        # NVML telemetry (clocks, temperature, power)
+pytest

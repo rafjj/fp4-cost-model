@@ -115,8 +115,13 @@ def _block_scaled_gemm_kernel(
     for _ in range(0, tl.cdiv(K, BLOCK_K)):
         a = tl.load(a_ptrs, mask=m_mask, other=0)
         b = tl.load(b_ptrs, mask=n_mask, other=0)
+        # Scales arrive as raw bytes (uint8) for both formats: Triton can't fill masked
+        # lanes of an fp8 load with an integer 0, so NVFP4's E4M3 scales are bitcast here.
         sa = tl.load(sa_ptrs, mask=m_mask, other=0)
         sb = tl.load(sb_ptrs, mask=n_mask, other=0)
+        if HAS_ALPHA:
+            sa = sa.to(tl.float8e4nv, bitcast=True)
+            sb = sb.to(tl.float8e4nv, bitcast=True)
         acc = tl.dot_scaled(a, sa, "e2m1", tl.trans(b), sb, "e2m1", acc)
         a_ptrs += BLOCK_K // 2
         b_ptrs += BLOCK_K // 2
@@ -145,7 +150,7 @@ def gemm_triton(a: QTensor, b: QTensor, config: GemmConfig = DEFAULT_GEMM_CONFIG
 
     grid = (triton.cdiv(m, config.BLOCK_M) * triton.cdiv(n, config.BLOCK_N),)
     compiled = _block_scaled_gemm_kernel[grid](
-        a.packed, b.packed, a.scales, b.scales, out, alpha_arg,
+        a.packed, b.packed, a.scales.view(torch.uint8), b.scales.view(torch.uint8), out, alpha_arg,
         m, n, k,
         a.packed.stride(0), b.packed.stride(0), a.scales.stride(0), b.scales.stride(0), out.stride(0),
         GROUP=g,

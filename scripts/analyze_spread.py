@@ -2,8 +2,10 @@
 
     python scripts/analyze_spread.py results/quant_*.csv results/gemm_*.csv
 
-Prints, per (family, recipe, L2 regime): the best static config, the median and
-p90 speedup of the per-shape oracle over it, and GATE PASS/FAIL. Also prints
+Prints, per (family, recipe, L2 regime, shape set): the best static config, the
+median and p90 speedup of the per-shape oracle over it (noise-guarded: chosen on
+half the samples, scored on the other half; naive numbers alongside), and GATE
+PASS/FAIL. Only the Llama shape set gates; probe shapes are a stress test. Also prints
 the legality counts (the sm_120 legality map) and measurement noise, and
 writes results/spread_summary.json.
 """
@@ -16,7 +18,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import pandas as pd  # noqa: E402
 
-from fp4cost.analysis import GATE_MEDIAN, GATE_P90, legality_table, noise_table, spread_table  # noqa: E402
+from fp4cost.analysis import (  # noqa: E402
+    GATE_MEDIAN, GATE_P90, GATE_SET, RQ2_K, RQ2_REGRET, RQ2_SHARE, RQ3_SHARE, RQ3_SLOWDOWN, RQ4_MAX_FRACTION,
+    RQ4_REGRET, legality_table, noise_table, rq3_table, spread_table,
+)
 
 
 def main():
@@ -36,11 +41,21 @@ def main():
 
     spread = spread_table(df)
     print(f"\n== Spread vs best static config  (gate: median >= {GATE_MEDIAN} or p90 >= {GATE_P90}) ==")
-    cols = ["family", "recipe", "regime", "n_shapes", "n_configs", "static_config",
-            "speedup_median", "speedup_p90", "speedup_max", "gate_pass", "note"]
+    cols = ["family", "recipe", "regime", "shape_set", "n_shapes", "n_configs", "static_config",
+            "speedup_median", "speedup_p90", "speedup_max", "speedup_median_naive", "speedup_p90_naive",
+            "gate_pass", "note"]
     print(spread[cols].to_string(index=False))
 
-    passed = spread[spread["gate_pass"]]
+    print(f"\nSuccess criteria (fixed before data): RQ2 within {RQ2_REGRET:.0%} at k<={RQ2_K} on >={RQ2_SHARE:.0%} "
+          f"of shapes; RQ3 >{RQ3_SLOWDOWN:.0%} slower on >={RQ3_SHARE:.0%} of shapes; "
+          f"RQ4 within {RQ4_REGRET:.0%} with <={RQ4_MAX_FRACTION:.0%} of scratch measurements")
+    rq3 = rq3_table(df)
+    if not rq3.empty:
+        print("\n== RQ3: does the best config change with the recipe? ==")
+        print(rq3.to_string(index=False))
+
+    gating = spread[spread["shape_set"].isin([GATE_SET, "unlabelled"])]
+    passed = gating[gating["gate_pass"].astype(bool)]
     print("\nVerdict:")
     if passed.empty:
         print("  No family passes. Per the plan: write up the spread study + legality map, pivot to the vLLM PR.")
@@ -48,12 +63,13 @@ def main():
         for fam in sorted(passed["family"].unique()):
             groups = passed[passed["family"] == fam]
             print(f"  {fam}: PASS in {len(groups)} group(s) -> continue to RQ2-RQ4")
-        for fam in sorted(set(spread["family"]) - set(passed["family"])):
+        for fam in sorted(set(gating["family"]) - set(passed["family"])):
             print(f"  {fam}: FAIL -> report as a negative result")
 
     os.makedirs("results", exist_ok=True)
     with open("results/spread_summary.json", "w") as f:
-        json.dump(spread.to_dict(orient="records"), f, indent=2, default=str)
+        json.dump({"spread": spread.to_dict(orient="records"), "rq3": rq3.to_dict(orient="records")},
+                  f, indent=2, default=str)
     print("\nwrote results/spread_summary.json")
 
 

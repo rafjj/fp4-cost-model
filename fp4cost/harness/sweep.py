@@ -220,6 +220,7 @@ def sweep(
                 wf = features.wave_features(grid_of(cfg), occ, dev.sm_count)
                 tel = clocks[cfg]
                 row.update(median_us=s.median_us, p10_us=s.p10_us, p90_us=s.p90_us, iqr_us=s.iqr_us, n=s.n,
+                           median_a_us=s.median_a_us, median_b_us=s.median_b_us,
                            n_regs=n_regs, n_spills=getattr(ck, "n_spills", -1), shared_bytes=shared, **wf,
                            sm_clock_min=min(t["sm_clock_mhz"] for t in tel),
                            sm_clock_med=sorted(t["sm_clock_mhz"] for t in tel)[len(tel) // 2],
@@ -249,7 +250,11 @@ def _done_shapes(out_csv: str, family: str, recipe_tag: str) -> set:
         return set()
     done = set()
     with open(out_csv) as f:
-        for r in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        if reader.fieldnames and reader.fieldnames != _FIELDS[family]:
+            raise SystemExit(f"{out_csv} was written with a different column set; appending would "
+                             f"misalign columns. Write to a new file.")
+        for r in reader:
             if r["family"] == family and r["recipe"] == recipe_tag:
                 done.add(tuple(int(r[f"shape_{k}"]) for k in ("M", "N", "K") if f"shape_{k}" in r))
     return done
@@ -257,7 +262,7 @@ def _done_shapes(out_csv: str, family: str, recipe_tag: str) -> set:
 
 _COMMON = ["family", "recipe", "config", "status", "detail", "l2_mode", "bytes", "flops", "regime",
            "gpu", "capability", "sm_count", "median_us", "p10_us", "p90_us", "iqr_us", "n",
-           "n_regs", "n_spills", "shared_bytes", "G", "occ_ctas_per_sm", "slots", "waves", "tail_ctas",
+           "median_a_us", "median_b_us", "n_regs", "n_spills", "shared_bytes", "G", "occ_ctas_per_sm", "slots", "waves", "tail_ctas",
            "tail_util", "wave_eff", "sm_clock_min", "sm_clock_med", "temp_max", "power_med"]
 _QSHAPE = ["shape_M", "shape_K", "shape_source"]
 _GSHAPE = ["shape_M", "shape_N", "shape_K", "shape_source"]

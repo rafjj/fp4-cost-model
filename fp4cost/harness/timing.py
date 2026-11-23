@@ -34,13 +34,17 @@ class Summary:
     p90_us: float
     iqr_us: float
     n: int
+    median_a_us: float  # even-indexed samples: split halves for the oracle noise guard
+    median_b_us: float  # odd-indexed samples (interleaved in time with A, so drift hits both)
 
     @staticmethod
     def of(samples_us: list[float]) -> "Summary":
         s = sorted(samples_us)
         n = len(s)
         q = lambda f: s[min(n - 1, max(0, int(round(f * (n - 1)))))]  # noqa: E731
-        return Summary(statistics.median(s), q(0.10), q(0.90), q(0.75) - q(0.25), n)
+        a, b = samples_us[0::2], samples_us[1::2]
+        half = lambda h: statistics.median(h) if h else float("nan")  # noqa: E731
+        return Summary(statistics.median(s), q(0.10), q(0.90), q(0.75) - q(0.25), n, half(a), half(b))
 
 
 def time_once(fn, flush: L2Flusher | None) -> float:

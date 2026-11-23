@@ -87,7 +87,14 @@ python scripts/analyze_spread.py results/*.csv
 Run one family per process: a CUDA fault (illegal address) poisons the context
 for the rest of the run, and runs resume where they stopped. The gate
 thresholds live in `fp4cost/analysis.py` (`GATE_MEDIAN = 1.15`,
-`GATE_P90 = 1.5`). Commit any change to them **before** the run.
+`GATE_P90 = 1.5`), next to the RQ2-RQ4 success criteria (`RQ2_*`, `RQ3_*`,
+`RQ4_*`). Commit any change to them **before** the run.
+
+Only the Llama layer shapes decide the gate; wave-boundary and probe shapes are
+reported as a separate `stress` shape set. The oracle is noise-guarded: each
+config's samples are split into interleaved halves (`median_a_us`,
+`median_b_us`), the oracle and static default are chosen on half A and scored
+on half B, and the unguarded `speedup_*_naive` numbers are printed alongside.
 
 Each CSV row is one (shape, config): status (`ok`, `wrong`, `compile_error`,
 `runtime_error`, `not_applicable`), median/p10/p90/IQR in microseconds, the

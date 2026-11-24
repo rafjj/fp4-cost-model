@@ -205,10 +205,24 @@ def pow2(e: torch.Tensor) -> torch.Tensor:
     return ((e + 127).to(torch.int32) << 23).view(torch.float32)
 
 
+def div_rn(a: torch.Tensor, b: float) -> torch.Tensor:
+    """a / b with IEEE round-to-nearest, on any device.
+
+    On CUDA, PyTorch computes ``tensor / python_scalar`` (and ``scalar / tensor``) as a
+    multiplication by the reciprocal, which is not correctly rounded. Near an E4M3
+    rounding tie that flips an NVFP4 scale (seen on the 5060 Ti: 27.625 / 6 * 2688/91
+    gives 136.00002 instead of 136.0, so 144 instead of 128). Dividing by a tensor
+    uses true division (div.rn), matching the kernels and the CPU.
+    """
+    return torch.div(a, torch.full_like(a, b))
+
+
 def nv_global_encode_scale(x: torch.Tensor) -> torch.Tensor:
     """FP32 tensor-wide encode scale g = (448 * 6) / amax(x). Returned as a 1-element tensor."""
     amax = x.abs().max().float()
-    g = torch.where(amax > 0, (E4M3_MAX * E2M1_MAX) / amax, torch.ones_like(amax))
+    num = torch.full_like(amax, E4M3_MAX * E2M1_MAX)
+    g = torch.where(amax > 0, torch.div(num, torch.where(amax > 0, amax, torch.ones_like(amax))),
+                    torch.ones_like(amax))
     return g.reshape(1)
 
 
@@ -272,7 +286,7 @@ def quantize(
         gs = nv_global_encode_scale(x if not recipe.hadamard else xf) if global_scale is None else global_scale
         gs = gs.float().to(x.device)
         # decode scale in E4M3 units: s = amax/6 * g, rounded to E4M3 (RN, saturating)
-        s = (amax / E2M1_MAX * gs).clamp(max=E4M3_MAX)
+        s = (div_rn(amax, E2M1_MAX) * gs).clamp(max=E4M3_MAX)
         s_fp8 = s.to(torch.float8_e4m3fn)
         s_f = s_fp8.float()
         enc = torch.where(s_f > 0, gs / s_f, torch.zeros_like(s_f))

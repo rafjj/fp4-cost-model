@@ -94,3 +94,34 @@ def test_gemm_reference_close_to_bf16():
     c = gemm_reference(quantize(a, r), quantize(b, r))
     ref = a.double() @ b.double().T
     assert (c - ref).norm() / ref.norm() < 0.15
+
+
+# ------------------------------------------------------------------ device-independent rounding
+
+def test_nvfp4_scale_tie_uses_true_division():
+    """27.625 / 6 * (2688 / 91) is exactly 136, the E4M3 tie between 128 and 144.
+    With IEEE division the FP32 value stays 136.0 and rounds to even (128); a reciprocal
+    multiply (PyTorch's tensor / scalar on CUDA) gives 136.00002 and 144. Seen on the GPU."""
+    from fp4cost.reference import nv_global_encode_scale
+    for dev in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+        x = torch.zeros(1, 32, device=dev)
+        x[0, 0], x[0, 16] = 27.625, 91.0
+        gs = nv_global_encode_scale(x)
+        q = quantize(x, Recipe("nvfp4", "rn", 0, "ocp"), global_scale=gs)
+        assert q.scales[0, 0].float().item() == 128.0, dev
+        assert q.scales[0, 1].float().item() == 448.0, dev
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("recipe", [Recipe("nvfp4", "rn", 0, "ocp"), Recipe("mxfp4", "rn", 0, "ocp"),
+                                    Recipe("mxfp4", "rn", 0, "ceil")], ids=lambda r: r.tag())
+def test_reference_is_bitwise_equal_on_cpu_and_gpu(recipe):
+    """The reference must not depend on the device it runs on (bf16 inputs make FP32 ties common)."""
+    g = torch.Generator().manual_seed(0)
+    for _ in range(20):
+        x = (torch.randn(64, 1024, generator=g) * torch.rand(64, 1, generator=g) * 30).to(torch.bfloat16)
+        x[:2] *= 20
+        qc = quantize(x, recipe)
+        qg = quantize(x.cuda(), recipe)
+        assert torch.equal(qc.scales.view(torch.uint8), qg.scales.view(torch.uint8).cpu())
+        assert torch.equal(qc.packed, qg.packed.cpu())

@@ -2,8 +2,9 @@
 
 Measuring how much kernel configuration matters for FP4 block-scaled kernels on
 consumer Blackwell (sm_120), and whether a wave-aware cost model can pick
-near-optimal configs from a few measurements. The study covers two kernel
-backends: **Triton** (in place) and hand-written **CUDA** (planned, see below).
+near-optimal configs from a few measurements. The study covers three kernel
+backends: **Triton** (in place), **CUTLASS** (planned, the CUDA reference point)
+and **hand-written CUDA** (planned), see below.
 
 This is the **week 0 starter**: correct reference quantizers, Triton kernels
 with their knobs exposed, a measurement harness, the week-5 spread test with
@@ -23,7 +24,7 @@ read, run and then rewritten as you go.
 ```
 fp4cost/
   reference.py        ground truth: MXFP4/NVFP4 quantize, RN + SR, Hadamard, reference GEMM
-  backends/           kernel backends: the interface (base.py) and Triton; CUDA to come
+  backends/           kernel backends: the interface (base.py) and Triton; CUTLASS and CUDA to come
   kernels/quantize.py families A + B: BF16 -> FP4 producer, optional fused Hadamard (Triton)
   kernels/gemm.py     family C: block-scaled FP4 GEMM via tl.dot_scaled (Triton)
   harness/            device info, NVML telemetry, L2 flush, timing, the sweep loop
@@ -120,29 +121,42 @@ compiled kernel's registers, spills and shared memory, wave features, and clock,
 temperature and power during its samples. The non-`ok` rows are the sm_120
 legality map.
 
-## CUDA backend (planned)
+## CUDA backends (planned)
 
-CUDA kernels will be a second backend, alongside Triton, for the same families
-and recipes. They also serve to build CUDA expertise, so they are written by
-hand (CUTLASS/CuTe as a reference point where useful). Plan:
+Two CUDA backends join Triton, for the same families and recipes, all measured
+with the same harness and checked against the same reference:
 
-1. A PyTorch extension built with `nvcc -arch=sm_120a -O3 -lineinfo`, exposing
-   the quantizer and GEMM launches with their knobs as runtime or template
-   parameters.
-2. `fp4cost/backends/cuda.py` implementing the `Backend` interface: config
-   space, launches, grid size, and registers/spills/shared memory from
-   `cudaFuncGetAttributes` (or `cuobjdump --dump-resource-usage`).
+- **`cutlass`: the reference point.** Kernels built on CUTLASS/CuTe, with their
+  knobs (tile shape, stages, schedule, ...) exposed as the config space. They
+  show what a mature library reaches on sm_120. Maintained with Claude.
+- **`cuda`: hand-written kernels.** Designed and written by hand, partly to
+  build CUDA expertise, then compared against `cutlass` and `triton` in this
+  harness.
+
+Shared plan:
+
+1. A PyTorch extension per backend, built with `nvcc -arch=sm_120a -O3
+   -lineinfo`, exposing the quantizer and GEMM launches with their knobs as
+   runtime or template parameters (one instantiation per config).
+2. `fp4cost/backends/cutlass.py` and `fp4cost/backends/cuda.py` implementing
+   the `Backend` interface: config space, launches, grid size, and
+   registers/spills/shared memory from `cudaFuncGetAttributes` (or
+   `cuobjdump --dump-resource-usage`).
 3. The same checks as Triton: bit-for-bit against `reference.py` for
    round-to-nearest, every config checked before it is timed.
-4. Start with the quantizer (families A/B: simplest, memory-bound), then the
-   block-scaled GEMM (family C).
+4. **Quantizer first** (families A/B: simplest, memory-bound), then the
+   block-scaled GEMM (family C). CUTLASS's sm_120 block-scaled GEMM examples
+   cover family C directly; for the quantizer, the `cutlass` reference is a
+   CuTe-based kernel, since CUTLASS ships FP4 quantization mainly inside GEMM
+   epilogues rather than as a stand-alone kernel (to confirm against the
+   installed CUTLASS version).
 
 **New research question (RQ5, draft):** does what we learn about one backend
-transfer to the other? For example, a cost model fit on Triton configs reaching
-near-oracle CUDA configs with few CUDA measurements, and whether the same
-shapes are config-sensitive on both backends. The exact wording and success
-criterion (`RQ5_*` in `fp4cost/analysis.py`) must be fixed **before any CUDA
-timing data**.
+transfer to the others? For example, a cost model fit on Triton configs
+reaching near-oracle CUTLASS/CUDA configs with few measurements, and whether the
+same shapes are config-sensitive on every backend. The exact wording and
+success criterion (`RQ5_*` in `fp4cost/analysis.py`) must be fixed **before any
+CUTLASS or CUDA timing data**.
 
 ## Weeks 6-9: models
 
@@ -189,8 +203,9 @@ real data. Its numbers say nothing about the 5060 Ti.
 
 - [ ] Column-wise (transposed) quantizer output for Wgrad, and the tensor-amax pass for NVFP4
 - [x] Backend interface and `backend` CSV column (Triton is the first backend)
-- [ ] CUDA backend: quantizers (families A/B), then block-scaled GEMM (family C)
-- [ ] RQ5 wording and success criterion, fixed before CUDA timing data
+- [ ] `cutlass` backend: quantizers (families A/B), then block-scaled GEMM (family C)
+- [ ] `cuda` backend (hand-written): quantizers first, then GEMM
+- [ ] RQ5 wording and success criterion, fixed before CUTLASS/CUDA timing data
 - [ ] Split-K and persistent scheduling knobs for the GEMM
 - [ ] Fused quantize -> GEMM prologue (stretch)
 - [ ] Transfer pilot script: reuse a model fit on one GPU with k measurements on another

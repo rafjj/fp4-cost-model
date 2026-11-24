@@ -1,0 +1,479 @@
+# Decision log
+
+This file records the decisions taken in the project and the steps that led to
+them, so that anyone (including us, months from now) can see **what** was
+decided, **why**, and **what else was considered**.
+
+How to read it:
+
+- **[At a glance](#at-a-glance)** lists every decision in one line.
+- Each **decision** then goes from simple to detailed: *In short* (one or two
+  plain sentences), *Why* (the reasoning), *Details* (the technical specifics,
+  alternatives, and where it lives in the code), and *Status*.
+- **[Steps taken](#steps-taken)** is the chronological diary of the work.
+- **[Open questions](#open-questions)** lists what is still to be decided.
+
+The research plan itself is the "Revised Plan" (Nov 2, 2026). The README's
+Timeline follows it; this log records where we followed it, refined it, or
+departed from it.
+
+A rule that runs through everything below: **anything that decides a result
+(thresholds, filters, success criteria) is fixed in code and committed before
+the data it applies to exists.** Changes are allowed only while no week-5 data
+exists, and every change is recorded here.
+
+---
+
+## At a glance
+
+| # | Date | Decision | Status |
+|---|---|---|---|
+| D1 | 2026-11-23 | Load NVFP4 scales as raw bytes so the Triton GEMM compiles on sm_120 | done `d036409` |
+| D2 | 2026-11-23 | Keep the GEMM on Triton: it uses the native FP4 tensor-core instruction | done |
+| D3 | 2026-11-23 | Only the Llama shapes decide the gate; wave-boundary shapes are a stress test | done `4f9a5c0` |
+| D4 | 2026-11-23 | Oracle noise guard: choose on half the samples, score on the other half | done `4f9a5c0`, `114e4ee` |
+| D5 | 2026-11-23 | RQ2-RQ4 success criteria fixed in code before data | done `4f9a5c0` |
+| D6 | 2026-11-24 | RQ2's threshold is read from one constant, not hardcoded | done `114e4ee` |
+| D7 | 2026-11-24 | RQ3: an illegal config is a separate outcome, but its numbers are kept | done `114e4ee` |
+| D8 | 2026-11-24 | Kernel backends behind one interface; every CSV row names its backend | done `29ad1e5` |
+| D9 | 2026-11-24 | Two CUDA backends: CUTLASS + QuTLASS as reference, hand-written CUDA alongside; new RQ5 | planned `407d1f8`, `635f105` |
+| D10 | 2026-11-24 | Follow the plan's order: MXFP4 GEMM first, then the quantizers | done `635f105` |
+| D11 | 2026-11-24 | HTML monitor for results; figures for the repo only from real data | done `ad6265d` |
+| D12 | 2026-11-24 | Clock rule: re-time once, then flag, shapes hit by throttling or a clock drop | done `635f105`, amended by D14 |
+| D13 | 2026-11-24 | Run every GPU with clocks unlocked | agreed, README update pending |
+| D14 | 2026-11-24 | Warm the GPU up before timing; add an absolute clock floor | agreed, to implement |
+| D15 | 2026-11-24 | Fixed seeds; check correctness on 10 inputs per config; fuzz in pytest | done `6eaf5a1` |
+| D16 | 2026-11-24 | The NVFP4 mismatch was a reference bug: compute scales with true division | done `4c83aa8` |
+
+---
+
+## Decisions
+
+### D1. Load NVFP4 scales as raw bytes
+
+**In short.** The NVFP4 GEMM failed to compile on the 5060 Ti. Passing its
+scale factors as plain bytes and converting them inside the kernel fixed it.
+
+**Why.** Without NVFP4 the GEMM family would only cover MXFP4, and the plan's
+recipe question (RQ3) needs both formats.
+
+**Details.** NVFP4 uses E4M3 (8-bit float) scales, one per 16 values. Triton
+loads tiles with a mask at the edges and fills the masked lanes with a default
+value; it could not fill an fp8 load with the integer 0. The kernel now loads
+the scales as `uint8` and bitcasts them to `float8e4nv`. The result lowers to the
+native `OMMA.SF...UE4M3.4X` instruction and all GEMM tests pass.
+Code: `fp4cost/kernels/gemm.py`.
+
+**Status.** Done, `d036409`.
+
+---
+
+### D2. Keep the GEMM on Triton
+
+**In short.** Triton's FP4 GEMM really uses the GPU's FP4 tensor cores, so we
+keep it instead of switching to CUTLASS.
+
+**Why.** The plan's day-1 risk: Triton's `dot_scaled` can silently fall back to
+converting FP4 to BF16, which gives correct results at the wrong speed. A
+correct result proves nothing about speed, so we had to look at the machine
+code.
+
+**Details.** `scripts/check_native_path.py` dumps PTX and SASS for both formats
+(`results/asm/`). Both contain the block-scaled MMA instruction (`OMMA.SF`), so
+the path is native. Still to record: the FP4 vs BF16 speed comparison from the
+same script, once the clock questions (D13, D14) are settled.
+
+**Status.** Done. The CUTLASS GEMM still comes in, but as a reference backend
+(D9), not as a replacement.
+
+---
+
+### D3. Only the Llama shapes decide the gate
+
+**In short.** The week-5 gate ("does config choice matter enough to continue?")
+is judged only on real Llama layer shapes. The shapes built to sit on wave
+boundaries are reported separately, as a stress test.
+
+**Why.** Wave-boundary shapes are designed to make config choice matter. Letting
+them vote would make the gate pass for reasons that say little about real
+workloads.
+
+**Details.** Each shape carries a `shape_source`; `shape_set()` maps `llama*` to
+`llama` and everything else to `stress`. `spread_table` groups by shape set and
+sets `gate_pass` only for the Llama set. The gate thresholds stay as in the
+plan: median speedup >= 1.15 or p90 >= 1.5, per family and per L2 regime.
+Code: `fp4cost/analysis.py`.
+
+**Status.** Done, `4f9a5c0`.
+
+---
+
+### D4. Oracle noise guard: split halves
+
+**In short.** The "best config" for a shape is picked on half of the
+measurements and its time is read from the other half, so lucky measurements
+can't make the best config look better than it is.
+
+**Why.** The oracle is the fastest of many noisy measurements. Picking and
+scoring on the same numbers rewards whichever config got a lucky sample, which
+inflates the spread, and the spread is what the gate measures.
+
+**Details.** Each config's samples are split into even and odd positions
+(`median_a_us`, `median_b_us`). Samples are interleaved in time, so slow drift
+affects both halves equally. Both the oracle and the static default are chosen
+on half A and scored on half B; the naive numbers are printed alongside.
+Alternatives from the plan: re-measure the top five configs (more GPU time), or
+repeated random splits (breaks the time interleaving). We kept the single
+even/odd split as cheap and already tested; the noise table from the first real
+sweep will show whether it is enough.
+
+**Status.** Done, `4f9a5c0`; choice confirmed `114e4ee`.
+
+---
+
+### D5. Success criteria fixed in code before data
+
+**In short.** What counts as success for RQ2, RQ3 and RQ4 is written as
+constants next to the gate, before any data, so we can't move the goalposts
+after seeing results.
+
+**Why.** Same reason as for the gate: a threshold chosen after seeing the data
+is no longer a test.
+
+**Details.** `RQ2_*`, `RQ3_*`, `RQ4_*` in `fp4cost/analysis.py`, with helpers
+`rq2_verdict`, `rq3_table`, `rq4_verdict`. Values are the plan's: RQ2 within 5%
+of the oracle at k <= 4 on >= 80% of held-out shapes; RQ3 > 5% slower on >= 20%
+of shapes; RQ4 within 5% with <= half the measurements needed from scratch.
+
+**Status.** Done, `4f9a5c0`.
+
+---
+
+### D6. RQ2's threshold comes from one constant
+
+**In short.** The RQ2 check used a hardcoded 5% in one place; it now always
+uses the `RQ2_REGRET` constant.
+
+**Why.** A latent bug: changing the constant would have silently changed
+nothing.
+
+**Details.** `models.evaluate()` takes `within` (default `RQ2_REGRET`) and
+reports `share_within` plus the threshold used. `rq2_verdict` refuses output
+computed at a different threshold.
+
+**Status.** Done, `114e4ee`.
+
+---
+
+### D7. RQ3: illegal configs are a separate outcome
+
+**In short.** RQ3 asks whether the best config for one recipe is also good for
+another. If that config doesn't even compile or run under the other recipe, we
+report it on its own instead of counting it as "the recipe matters", but we
+keep all its numbers.
+
+**Why.** "Illegal" and "slower" are different findings. Counting illegal configs
+as "slower" would inflate RQ3. Their performance is still interesting, so it is
+kept for later analysis.
+
+**Details.** `rq3_detail` gives one row per (recipe pair, shape): the config's
+time under its own recipe, the other recipe's oracle, and the best legal
+fallback with its slowdown. `rq3_table` computes `share_slower` over legal shapes
+only, reports `n_illegal` and `share_illegal` separately, and adds
+`share_slower_fallback` for comparison. `analyze_spread.py` writes
+`results/rq3_detail.csv`. An early version counted illegal configs as slower;
+it was corrected the same day after clarifying the intent.
+
+**Status.** Done, `114e4ee`.
+
+---
+
+### D8. Backends behind one interface
+
+**In short.** Kernels now come from interchangeable "backends" (Triton today,
+CUDA later), measured by the same harness and checked against the same
+reference.
+
+**Why.** We want CUDA kernels in the study (D9). Doing the plumbing before any
+data meant the CSV format didn't have to change after the protocol was frozen.
+
+**Details.** `fp4cost/backends/`: a `Backend` supplies config space, launches,
+grid size and compiled-kernel resources (registers, spills, shared memory,
+threads). Inputs, reference and correctness checks stay in the sweep. Every CSV
+row has a `backend` column; all analysis groups by backend, so configs are
+never compared across backends, and the gate applies per backend.
+`models.evaluate()` refuses mixed-backend data. `run_spread.py --backend`.
+
+**Status.** Done, `29ad1e5`.
+
+---
+
+### D9. Two CUDA backends and RQ5
+
+**In short.** Besides Triton, the study will include CUDA kernels from two
+sources: existing library kernels (CUTLASS for the GEMM, QuTLASS for the
+quantizers) as the reference point, and hand-written CUDA kernels. Comparing
+them adds a new research question, RQ5.
+
+**Why.** CUDA was part of the original idea. The library kernels show what a
+mature implementation reaches on sm_120. The hand-written kernels build CUDA
+expertise, which is a goal in its own right.
+
+**Details.**
+- `cutlass` backend: CUTLASS's sm_120 block-scaled GEMM examples and QuTLASS's
+  `fusedQuantize` / fused Hadamard kernels, with their knobs exposed. Built and
+  maintained with Claude.
+- `cuda` backend: designed by hand, compared in the same harness. Kept off the
+  critical path: it must never delay the week-5 gate. The plan notes that
+  reusing kernels saves about two weeks and that "the contribution is the
+  knobs, the harness and the dataset".
+- RQ5 (draft): does what we learn on one backend transfer to the others? Its
+  wording and success criterion must be fixed before any CUTLASS or CUDA timing
+  data.
+- Earlier the same day the README said the quantizer would come first and that
+  a CuTe-based quantizer would be needed. Reading the plan corrected both: GEMM
+  first (D10), and QuTLASS already provides the quantizers.
+
+**Status.** Planned; README `407d1f8`, corrected `635f105`.
+
+---
+
+### D10. Follow the plan's order: MXFP4 GEMM first
+
+**In short.** The MXFP4 GEMM goes through the spread test and the models first;
+the quantizers and other recipes follow.
+
+**Why.** The plan's "deep before wide" rule: the GEMM is where config choice is
+most likely to matter, and finishing one family end to end protects against
+schedule slips. The quantizers are rated likely to show little spread.
+
+**Details.** The week-5 commands in the README run MXFP4 GEMM, then NVFP4 GEMM,
+then the quantizer families. The README timeline mirrors the plan's six phases
+with a status per item.
+
+**Status.** Done, `635f105`.
+
+---
+
+### D11. HTML monitor; repo figures only from real data
+
+**In short.** `scripts/report.py` turns the result CSVs into one web page with
+charts, to follow a run at a glance. At the end of the project, accurate
+figures will go into the repo.
+
+**Why.** Tables in a terminal are hard to scan while a run is going. The page
+can also be opened remotely.
+
+**Details.** Self-contained HTML (inline SVG and CSS, no network): gate verdict,
+speedup vs the gate lines, per-shape spread, legality map, noise histograms,
+clocks and temperature, RQ3 and group tables. Numbers come from
+`fp4cost/analysis.py`, so they match `analyze_spread.py`. `--demo` uses the
+toy simulator and says so on the page. A copy is published as a private
+claude.ai page for remote viewing. Figures committed to the repo must come from
+real data and state their source run (GPU, clocks, date, commit).
+
+**Status.** Done, `ad6265d`. Figure export: later.
+
+---
+
+### D12. Clock rule: re-time, then flag
+
+**In short.** If the GPU slowed down while a shape was being timed, that shape
+is measured again once. If it is still bad, it stays in the data, marked, and
+is left out of the analysis.
+
+**Why.** A GPU slows itself down when hot or at its power limit. A shape timed
+during a slowdown looks slower than it is. This matters most for the models
+(RQ2, RQ4), which learn from absolute times across shapes. The plan says to
+drop runs where clocks fall below a threshold; this makes that concrete.
+
+**Details.**
+- All configs of a shape are timed together as one block, in random order.
+- One NVML reading per timed sample (it was every 10th).
+- A block is invalid if NVML reported power-cap, thermal or hardware-slowdown
+  throttling, or the lowest SM clock fell more than 5% below the reference (the
+  locked clock if given, else the run's median clock). Readings taken while the
+  GPU reports idle are ignored.
+- Invalid shapes are re-timed once at the end of the sweep (`attempt` 2); still
+  invalid means kept, flagged, excluded from the gate, RQ3 and the models.
+- Unit: the whole shape block, never single rows. Dropping one row could remove
+  the true best config and distort the spread.
+- Rejected: correcting times by the clock ratio. Memory-bound kernels don't
+  scale with the SM clock.
+- `analyze_spread.py` prints re-timed and excluded counts and repeats the gate
+  without the rule as a robustness check.
+- Constants `CLOCK_DROP`, `THROTTLE_BAD` in `fp4cost/analysis.py`.
+
+**Status.** Done, `635f105`. The first real sweep exposed a gap; see D14.
+
+---
+
+### D13. Unlocked clocks on every GPU
+
+**In short.** All primary measurements run with the GPU's normal, unlocked
+clocks, on our card and on rented ones alike.
+
+**Why.** Rented GPUs usually can't be locked (it needs root on the host, and
+rentals are typically containers). If our card were locked and the rented ones
+weren't, a difference in RQ4 could come from the lock rather than the hardware.
+Locking also changes what is measured: it fixes the SM clock but not the memory
+clock, which shifts the balance between compute and memory and can change which
+config is best. And unlocked is how these kernels run in practice.
+
+**Details.**
+- The protocol already handles unlocked clocks: random order, split halves,
+  medians, and the clock rule (D12, D14).
+- `--locked-clock` stays, but only for diagnostics, for example a side
+  experiment measuring how much noise locking removes.
+- To add: record the power limit and maximum clocks for every run, and warn if
+  clocks are locked when they shouldn't be (a rented host may have set a lock or
+  lowered the power limit).
+- This was the project owner's call; the first draft of the protocol assumed
+  locking on the 5060 Ti.
+
+**Status.** Agreed. README and recording of power limit / max clocks pending.
+
+---
+
+### D14. Warm-up and an absolute clock floor
+
+**In short.** In the first quick sweep the GPU stayed at idle speed the whole
+time, and the clock rule didn't notice. Two fixes: keep the GPU busy before
+timing each shape, and also compare the clock against the card's maximum, not
+only against the run's own median.
+
+**Why.** Each shape spends about a minute compiling and checking configs, during
+which the GPU drops to its idle power state. The timing itself then takes under
+a second, which ends before the driver raises the clocks. Every sample read
+about 247 MHz instead of about 2600 MHz. The rule's reference was the run's
+median clock, so when the whole run is slow the median is slow too, and
+nothing looks wrong.
+
+**Details.**
+- Warm-up: before timing a shape, run load until NVML reports the clock near
+  the card's boost level, instead of only 3 launches per config.
+- Absolute floor: a block is also invalid if its clock is below 80% of the
+  card's maximum SM clock (read from NVML).
+- Side observation: many medians were exact multiples of 1.024 us with zero
+  spread, a sign of coarse timer resolution at these clocks and kernel sizes.
+  To revisit once clocks are right (CUDA graphs for small shapes, per the
+  README caveat).
+- Allowed as a change to a pre-registered rule because no week-5 data exists.
+
+**Status.** Agreed, to implement.
+
+---
+
+### D15. Fixed seeds, 10 correctness inputs, fuzzing
+
+**In short.** Every input is now generated from a known seed so any failure can
+be reproduced. Each config is checked for correctness on 10 different inputs,
+some random and some deliberately tricky, but timed on just one. Heavy fuzzing
+moves to the test suite.
+
+**Why.** In the quick sweep, all NVFP4 configs failed the exact-match check on
+one shape, and 4 fresh tries could not reproduce it, because the sweep didn't
+keep its random input. Checking more inputs catches rare cases; fixed seeds
+make them reproducible. Timing on 10 inputs would be pointless: a kernel's speed
+barely depends on the values it processes.
+
+**Details.**
+- Seeds are derived from (shape, recipe, index), so reruns see the same inputs.
+- 10 correctness seeds per config: 6 random, 4 adversarial (round-to-nearest
+  ties, scales on E4M3 rounding boundaries, zero and constant blocks, outliers,
+  values near saturation and near zero, negative zero). Timing uses seed 0.
+- A failure on any seed marks the config `wrong`, records the seed, and saves
+  the input to `results/failures/`.
+- Cost, measured: on an 8192x4096 shape with 20 configs, already compiled,
+  0.3 s with 1 input and 4.4 s with 10, mostly generating inputs on the CPU
+  (kept on the CPU so every machine gets identical inputs). Over a full config
+  space this is roughly +10-15 s per shape, against about a minute of compiling.
+- A pytest fuzz test runs thousands of seeds on small shapes, without timing.
+- A mismatch means the kernel and `reference.py` disagree, not that the kernel
+  is wrong: debugging checks both against the format spec.
+
+**Status.** Done, `6eaf5a1`. Code:
+`fp4cost/inputs.py`, pass 1 of `fp4cost/harness/sweep.py`, `tests/test_fuzz.py`.
+1000 seeds x 5 round-to-nearest recipes x 3 configs pass bit-exact. The NVFP4
+mismatch that motivated it was solved separately (D16).
+
+---
+
+### D16. The NVFP4 mismatch was a bug in the reference
+
+**In short.** When NVFP4 configs disagreed with the reference, the kernel was
+right and our reference was wrong. The reference now does a true division, and
+the two agree on every input we tried.
+
+**Why it matters.** The reference is the ground truth every kernel, on every
+backend, is checked against. A wrong reference would have marked correct
+kernels as broken (and could have hidden broken ones), and it behaved
+differently on CPU and GPU, so the CPU tests could never catch it.
+
+**Details.**
+- Each NVFP4 block's scale is `amax / 6 * global_scale`, rounded to E4M3.
+- On the GPU, PyTorch computes `tensor / 6` as `tensor * (1/6)`. That is
+  not correctly rounded: it can be off by one step in the last bit.
+- bf16 inputs have few distinct values, so that last bit often sits right on
+  an E4M3 rounding tie. Example from the failing input: `27.625 / 6 * 2688/91`
+  is exactly 136, halfway between the E4M3 values 128 and 144. True division
+  keeps 136.0, and ties round to even, giving 128 (the kernel). The reciprocal
+  gives 136.00002 and rounds up to 144 (the reference).
+- How it was found: brute force over seeds with the sweep's exact setup
+  reproduced it (3 failures in 76 seeds). The failing scales were all just
+  above a tie. A standalone probe showed Triton's FP32 to E4M3 conversion is a
+  single correct rounding, which pointed back at the reference.
+- Fix: `reference.div_rn` divides by a tensor, which PyTorch does with IEEE
+  division on every device. Used for the block scale and the global scale.
+- Verified: 0 failures in 200 seeds, with and without Hadamard. Regression
+  tests: the exact tie case on CPU and GPU, and the reference bit-for-bit equal
+  on CPU and GPU for three recipes. Both tests fail on the old reference.
+- Lesson: "the kernel and the reference disagree" does not tell you which one
+  is wrong (D15's last point). And the reference must be device-independent,
+  which is now tested.
+
+**Status.** Done, `4c83aa8`.
+
+---
+
+## Steps taken
+
+### 2026-11-23 (evening)
+
+- First run on the 5060 Ti. `check_env.py`: sm_120, 36 SMs, 32 MB L2, driver
+  595.99, CUDA 13.2, torch 2.15, Triton 3.9. All quantizer recipes matched the
+  reference bit-for-bit; MXFP4 GEMM passed; NVFP4 GEMM failed to compile.
+- `check_native_path.py`: native block-scaled MMA in SASS (D2).
+- Fixed the NVFP4 compile (D1).
+- Wrote the week-5 protocol: Llama-shape gate, split-half noise guard, RQ
+  criteria (D3, D4, D5). Three analysis choices left open for review.
+
+### 2026-11-24
+
+- Settled the three open choices (D4, D6, D7) and merged to `main`.
+- Re-ran `check_env.py`: all six checks pass, NVFP4 GEMM included.
+- Updated the README status (it still said "CPU only").
+- Built the backend interface (D8) and planned the CUDA backends (D9).
+- Built the HTML monitor (D11).
+- Read the revised plan; aligned the README timeline and order with it (D10).
+- Designed and added the clock rule (D12); decided on unlocked clocks (D13).
+- First quick sweep (Triton quantizers, 3 shapes, 20 configs, 10 reps, both
+  formats). Two findings: the GPU sat at idle clocks during timing (D14), and
+  NVFP4 failed the exact-match check on one shape (D15). Timing numbers from
+  this run are not usable.
+- Reproduced the NVFP4 mismatch by brute force over seeds, traced it to the
+  reference's division on the GPU, fixed it (D16).
+- Seeded inputs and 10-input correctness checks in the sweep, plus pytest
+  fuzzing with adversarial inputs (D15).
+
+---
+
+## Open questions
+
+- **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
+  CUDA timing data.
+- **Is the split-half noise guard enough?** Revisit after the first noise table
+  with correct clocks; the alternative is re-measuring the top five configs.
+- **Timer resolution for small kernels.** CUDA events may be too coarse for
+  the smallest quantizer shapes; CUDA graphs or CUPTI if the noise table says
+  so.

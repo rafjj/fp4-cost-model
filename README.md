@@ -6,6 +6,8 @@ near-optimal configs from a few measurements. The study covers three kernel
 backends: **Triton** (in place), **CUTLASS + QuTLASS** (planned, the CUDA
 reference point) and **hand-written CUDA** (planned), see below. The plan is
 the "Revised Plan" doc (Nov 2, 2026); the timeline below follows it.
+Decisions and the reasoning behind them are logged in
+[`docs/decision-log.md`](docs/decision-log.md).
 
 This is the **week 0 starter**: correct reference quantizers, Triton kernels
 with their knobs exposed, a measurement harness, the week-5 spread test with

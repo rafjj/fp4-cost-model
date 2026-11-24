@@ -191,3 +191,34 @@ def test_sweep_flags_shape_still_throttled_after_retime(tmp_path):
     df = pd.read_csv(out)
     assert df["attempt"].max() == 2  # re-timed exactly once
     assert not clock_filter(df)["clock_valid"].any() and apply_clock_rule(df).empty
+
+
+@gpu
+def test_sweep_checks_every_seed_and_saves_failing_input(tmp_path):
+    """A config that is wrong on input 3 only must be caught, marked wrong, and its input saved."""
+    from fp4cost.backends.triton import TritonBackend
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    from fp4cost.inputs import input_kind, input_seed, make_input
+    shape = {"M": 128, "K": 256, "source": "llama8b_test"}
+    x3 = make_input(128, 256, input_seed(shape, MX.tag(), 3), input_kind(3), "cuda", MX.group)
+    cfgs = [c for c in TritonBackend().config_space("quant", MX) if c.BLOCK_M <= 64][:2]
+
+    class Faulty(TritonBackend):
+        def quantize(self, x, recipe, cfg, **kw):
+            q, ck = super().quantize(x, recipe, cfg, **kw)
+            if cfg == cfgs[1] and torch.equal(x, x3):
+                q.packed[0, 0] ^= 1  # flip one bit, only on input 3
+            return q, ck
+
+    out = str(tmp_path / "t.csv")
+    sweep("quant", MX, [shape], cfgs, device_info(), out, SweepOptions(reps=4, warmup=1), backend=Faulty())
+    df = pd.read_csv(out).set_index("config")
+    good, bad = cfgs[0].key(), cfgs[1].key()
+    assert df.loc[good, "status"] == "ok" and df.loc[good, "check_seeds"] == 10
+    assert df.loc[bad, "status"] == "wrong" and "input 3 (bf16_bits)" in df.loc[bad, "detail"]
+    saved = list((tmp_path / "failures").glob("*.pt"))
+    assert len(saved) == 1
+    blob = torch.load(saved[0])
+    assert blob["index"] == 3 and blob["configs"] == [bad]
+    assert torch.equal(blob["inputs"]["x"], x3.cpu())

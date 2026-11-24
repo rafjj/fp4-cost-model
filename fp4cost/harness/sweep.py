@@ -29,6 +29,7 @@ import torch
 from .. import features
 from ..analysis import NVML_IDLE, clock_filter
 from ..backends import Backend
+from ..inputs import input_kind, input_seed, make_input
 from ..kernels.gemm import gemm_bytes_moved, gemm_flops
 from ..kernels.quantize import quant_bytes_moved
 from ..reference import Recipe, apply_hadamard, dequantize, nv_global_encode_scale, quantize, rotation_matrix
@@ -56,6 +57,7 @@ class SweepOptions:
     seed: int = 0
     nvml_every: int = 1         # NVML reading every N timed launches (1: one per sample, for the clock rule)
     clock_locked_mhz: int = 0   # the -lgc value if clocks are locked (the clock rule's reference), else 0
+    check_seeds: int = 10       # inputs each config is checked on (index 0 is also the timing input)
     max_configs: int | None = None  # random subset of the config space, for quick runs
 
 
@@ -88,10 +90,11 @@ def check_gemm(c: torch.Tensor, ref_rows: torch.Tensor) -> tuple[bool, str]:
 # Per-family setup: returns (run(config), check(config) -> (ok, msg), meta, grid_of(config))
 # --------------------------------------------------------------------------- #
 
-def _setup_quant(backend: Backend, family: str, shape: dict, recipe: Recipe, dev: DeviceInfo):
+def _setup_quant(backend: Backend, family: str, shape: dict, recipe: Recipe, dev: DeviceInfo, index: int = 0):
     m, k = shape["M"], shape["K"]
-    x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
-    x[: max(1, m // 64)] *= 20  # a few outlier rows, like real activations
+    # SR is checked statistically, which only makes sense on Gaussian data: adversarial kinds are RN-only.
+    kind = input_kind(index) if recipe.rounding == "rn" else "randn"
+    x = make_input(m, k, input_seed(shape, recipe.tag(), index), kind, DEVICE, recipe.group)
     src = apply_hadamard(x, recipe.hadamard) if recipe.hadamard else x
     gs = nv_global_encode_scale(src) if recipe.fmt == "nvfp4" else None
     ref = quantize(x, Recipe(recipe.fmt, "rn", recipe.hadamard, recipe.mx_scale), global_scale=gs)
@@ -111,13 +114,16 @@ def _setup_quant(backend: Backend, family: str, shape: dict, recipe: Recipe, dev
     bytes_ = quant_bytes_moved(m, k, recipe)
     meta = {"bytes": bytes_, "flops": 0, "regime": features.l2_regime(bytes_, dev.l2_bytes)}
     grid = lambda cfg: backend.grid_size(family, shape, cfg)  # noqa: E731
+    run.inputs = {"x": x, "global_scale": gs}
     return run, check, meta, grid
 
 
-def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev: DeviceInfo, check_rows: int = 256):
+def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev: DeviceInfo, index: int = 0,
+                check_rows: int = 256):
     m, n, k = shape["M"], shape["N"], shape["K"]
-    a = quantize(torch.randn(m, k, device=DEVICE), recipe)
-    b = quantize(torch.randn(n, k, device=DEVICE), recipe)
+    kind = input_kind(index)
+    a = quantize(make_input(m, k, input_seed(shape, recipe.tag() + "|a", index), kind, DEVICE, recipe.group), recipe)
+    b = quantize(make_input(n, k, input_seed(shape, recipe.tag() + "|b", index), kind, DEVICE, recipe.group), recipe)
     rows = min(m, check_rows)
     a_sub = type(a)(a.packed[:rows], a.scales[:rows], a.recipe, a.global_scale)
     ref_rows = dequantize(a_sub).double() @ dequantize(b).double().T
@@ -134,6 +140,8 @@ def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev:
     bytes_ = gemm_bytes_moved(m, n, k, recipe.group)
     meta = {"bytes": bytes_, "flops": gemm_flops(m, n, k), "regime": features.l2_regime(bytes_, dev.l2_bytes)}
     grid = lambda cfg: backend.grid_size(family, shape, cfg)  # noqa: E731
+    run.inputs = {"a_packed": a.packed, "a_scales": a.scales, "b_packed": b.packed, "b_scales": b.scales,
+                  "global_scale_a": a.global_scale, "global_scale_b": b.global_scale}
     return run, check, meta, grid
 
 
@@ -186,31 +194,55 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                    rng, out_csv, fields):
     t0 = time.time()
     setup = _setup_quant if family in ("quant", "had_quant") else _setup_gemm
-    try:
-        run, check, meta, grid_of = setup(backend, family, shape, recipe, dev)
-    except torch.cuda.OutOfMemoryError:
-        print(f"[{label}] {shape}: OOM building inputs, skipped")
-        _empty_cache()
-        return
 
-    # ---- pass 1: legality + correctness (the sm_120 legality map)
+    # ---- pass 1: legality + correctness on opts.check_seeds inputs (the sm_120 legality map).
+    # One input at a time, so memory stays at one input; input 0 is kept for timing.
     status, detail, compiled = {}, {}, {}
-    for cfg in configs:
+    n_seeds = max(1, opts.check_seeds)
+    for index in range(n_seeds):
         try:
-            _, ck = run(cfg)
-            ok, msg = check(cfg)
-            status[cfg], detail[cfg], compiled[cfg] = ("ok" if ok else "wrong"), msg, ck
-        except AssertionError as e:  # config does not tile this shape (e.g. K % BLOCK_K != 0)
-            status[cfg], detail[cfg] = "not_applicable", str(e)[:160]
-        except Exception as e:  # OutOfResources, compile errors, illegal launches
-            name = type(e).__name__
-            kind = "compile_error" if ("Resources" in name or "Compil" in name) else "runtime_error"
-            status[cfg], detail[cfg] = kind, f"{name}: {str(e).splitlines()[0][:160] if str(e) else ''}"
-            if kind == "runtime_error":
-                traceback.print_exc(limit=1)
-                _sync()
+            run_i, check_i, meta_i, grid_i = setup(backend, family, shape, recipe, dev, index)
+        except torch.cuda.OutOfMemoryError:
+            print(f"[{label}] {shape}: OOM building input {index}, skipped")
+            _empty_cache()
+            return
+        if index == 0:
+            run, meta, grid_of = run_i, meta_i, grid_i
+        failed_here = []
+        for cfg in configs:
+            if status.get(cfg, "ok") != "ok":
+                continue  # already failed on an earlier input, or illegal
+            try:
+                out, ck = run_i(cfg)
+                ok, msg = check_i(cfg)
+                if index == 0:
+                    compiled[cfg] = ck
+                if ok:
+                    status[cfg], detail[cfg] = "ok", ""
+                else:
+                    status[cfg] = "wrong"
+                    detail[cfg] = f"input {index} ({input_kind(index)}): {msg}"
+                    failed_here.append(cfg)
+            except AssertionError as e:  # config does not tile this shape (e.g. K % BLOCK_K != 0)
+                status[cfg], detail[cfg] = "not_applicable", str(e)[:160]
+            except Exception as e:  # OutOfResources, compile errors, illegal launches
+                name = type(e).__name__
+                kind = "compile_error" if ("Resources" in name or "Compil" in name) else "runtime_error"
+                status[cfg], detail[cfg] = kind, f"{name}: {str(e).splitlines()[0][:160] if str(e) else ''}"
+                if kind == "runtime_error":
+                    traceback.print_exc(limit=1)
+                    _sync()
+        if failed_here:
+            path = _save_failure(out_csv, backend.name, family, recipe, shape, index, failed_here, detail, run_i)
+            print(f"[{label}] {shape}: {len(failed_here)} config(s) wrong on input {index} "
+                  f"({input_kind(index)}), saved {path}")
+        del check_i
+        if index > 0:
+            del run_i
 
     legal = [c for c in configs if status[c] == "ok"]
+    for cfg in legal:
+        detail[cfg] = f"checked on {n_seeds} inputs"
 
     # ---- pass 2: timing, (config, rep) in random order, one NVML reading per sample
     for cfg in legal:
@@ -240,7 +272,7 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                "status": status[cfg], "detail": detail[cfg], "l2_mode": opts.l2,
                "bytes": meta["bytes"], "flops": meta["flops"], "regime": meta["regime"],
                "gpu": dev.name, "capability": dev.capability, "sm_count": dev.sm_count,
-               "attempt": attempt, "clock_locked_mhz": opts.clock_locked_mhz,
+               "attempt": attempt, "clock_locked_mhz": opts.clock_locked_mhz, "check_seeds": n_seeds,
                "block_throttle": block["throttle"], "block_clock_min": block["clock_min"],
                "block_clock_med": block["clock_med"], "block_clock_readings": block["n"]}
         if status[cfg] == "ok":
@@ -269,8 +301,22 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
     clock = f", clock min {block['clock_min']:.0f} MHz" if block["clock_min"] > 0 else ""
     print(f"[{label}] {backend.name} {family} {recipe.tag()} {shape}: "
           f"{len(legal)}/{len(configs)} legal, best {best:.1f} us{clock}, {time.time() - t0:.0f}s")
-    del run, check
+    del run
     _empty_cache()
+
+
+def _save_failure(out_csv, backend, family, recipe, shape, index, cfgs, detail, run) -> str:
+    """Save the input that made configs fail, so the failure can be reproduced and debugged."""
+    root = os.path.join(os.path.dirname(out_csv) or ".", "failures")
+    os.makedirs(root, exist_ok=True)
+    sk = "x".join(str(int(shape[k])) for k in ("M", "N", "K") if k in shape)
+    path = os.path.join(root, f"{backend}_{family}_{recipe.tag()}_{sk}_input{index}.pt")
+    torch.save({"backend": backend, "family": family, "recipe": recipe.tag(), "shape": shape, "index": index,
+                "kind": input_kind(index), "seed": input_seed(shape, recipe.tag(), index),
+                "configs": [c.key() for c in cfgs], "details": {c.key(): detail[c] for c in cfgs},
+                "inputs": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in getattr(run, "inputs", {}).items()}},
+               path)
+    return path
 
 
 def _clock_summary(readings: list[dict]) -> dict:
@@ -335,7 +381,7 @@ _COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode
            "median_a_us", "median_b_us", "n_regs", "n_spills", "shared_bytes", "threads_per_cta",
            "G", "occ_ctas_per_sm", "slots", "waves", "tail_ctas",
            "tail_util", "wave_eff", "sm_clock_min", "sm_clock_med", "throttle_reasons", "temp_max", "power_med",
-           "attempt", "clock_locked_mhz", "block_throttle", "block_clock_min", "block_clock_med",
+           "attempt", "clock_locked_mhz", "check_seeds", "block_throttle", "block_clock_min", "block_clock_med",
            "block_clock_readings"]
 _SHAPE = {"quant": ["shape_M", "shape_K", "shape_source"], "had_quant": ["shape_M", "shape_K", "shape_source"],
           "gemm": ["shape_M", "shape_N", "shape_K", "shape_source"]}

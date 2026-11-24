@@ -40,8 +40,8 @@ exists, and every change is recorded here.
 | D10 | 2026-11-24 | Follow the plan's order: MXFP4 GEMM first, then the quantizers | done `635f105` |
 | D11 | 2026-11-24 | HTML monitor for results; figures for the repo only from real data | done `ad6265d` |
 | D12 | 2026-11-24 | Clock rule: re-time once, then flag, shapes hit by throttling or a clock drop | done `635f105`, amended by D14 |
-| D13 | 2026-11-24 | Run every GPU with clocks unlocked | agreed, README update pending |
-| D14 | 2026-11-24 | Warm the GPU up before timing; add an absolute clock floor | agreed, to implement |
+| D13 | 2026-11-24 | Run every GPU with clocks unlocked | done |
+| D14 | 2026-11-24 | Warm the GPU up before timing; add an absolute clock floor (50% of max) | done, floor value to confirm |
 | D15 | 2026-11-24 | Fixed seeds; check correctness on 10 inputs per config; fuzz in pytest | done `6eaf5a1` |
 | D16 | 2026-11-24 | The NVFP4 mismatch was a reference bug: compute scales with true division | done `4c83aa8` |
 
@@ -331,7 +331,10 @@ config is best. And unlocked is how these kernels run in practice.
 - This was the project owner's call; the first draft of the protocol assumed
   locking on the 5060 Ti.
 
-**Status.** Agreed. README and recording of power limit / max clocks pending.
+**Status.** Done. The README protocol runs unlocked; every run records the
+card's maximum clocks and power limit, and `run_spread.py` warns if the power
+limit is below the default. Detecting a lock directly isn't possible through
+NVML on this card (the application-clock query is "Not Supported").
 
 ---
 
@@ -350,17 +353,36 @@ median clock, so when the whole run is slow the median is slow too, and
 nothing looks wrong.
 
 **Details.**
-- Warm-up: before timing a shape, run load until NVML reports the clock near
-  the card's boost level, instead of only 3 launches per config.
-- Absolute floor: a block is also invalid if its clock is below 80% of the
-  card's maximum SM clock (read from NVML).
+- Measured on the 5060 Ti before writing the fix:
+  - after 15-30 s without GPU work (compiling takes longer than that), the
+    GPU drops to P8, about 217-247 MHz;
+  - NVML's "idle" throttle flag stays off in P8, so ignoring "idle" readings
+    never triggered;
+  - with bursty load like the sweep's, it ramps to P1 (about 2770 MHz) in
+    about 0.4 s, longer than a small shape's whole timing (0.1-0.3 s);
+  - under a minute of heavy load the clock drifts from 2602 to 2512 MHz while
+    the card warms from 56 to 73 C and sits at its 180 W power limit, and NVML
+    reports no throttle reason at all. Only the clock values show the drift.
+- Warm-up: before timing a shape, its kernels run (with the L2 flush) for at
+  least 1 s and until NVML reports P0-P2 and a clock above the floor, capped
+  at 10 s. The time spent is recorded (`warmup_s`), as is the highest P-state
+  seen during timing (`block_pstate_max`).
+- Absolute floor: a block is also invalid if its lowest clock is below
+  `CLOCK_FLOOR` x the card's maximum SM clock from NVML.
+- The floor's value: 80% was proposed first. The measurements changed it to
+  **50%**: NVML's "maximum" is 3090 MHz, well above what the card sustains, and
+  hot under full load the card runs at 2512 MHz, 81% of that maximum. An 80%
+  floor would flag normal operation; 50% (1545 MHz) sits far from both idle
+  (about 220 MHz) and normal (2500-2770 MHz). Slower drifts are the 5% relative
+  test's job.
 - Side observation: many medians were exact multiples of 1.024 us with zero
-  spread, a sign of coarse timer resolution at these clocks and kernel sizes.
-  To revisit once clocks are right (CUDA graphs for small shapes, per the
-  README caveat).
+  spread, a sign of coarse timer resolution at idle clocks. To revisit once
+  clocks are right (CUDA graphs for small shapes, per the README caveat).
 - Allowed as a change to a pre-registered rule because no week-5 data exists.
+- Validated: the quick sweep re-run after 40 s of idle (P8) timed every shape
+  in P1 at 2745-2760 MHz, with 1.0 s of warm-up each (the first run: 247 MHz).
 
-**Status.** Agreed, to implement.
+**Status.** Implemented, value 50% to be confirmed by the project owner.
 
 ---
 
@@ -465,6 +487,9 @@ differently on CPU and GPU, so the CPU tests could never catch it.
   reference's division on the GPU, fixed it (D16).
 - Seeded inputs and 10-input correctness checks in the sweep, plus pytest
   fuzzing with adversarial inputs (D15).
+- Measured idle, ramp-up and sustained clocks; added the warm-up and the
+  absolute floor (D14); made unlocked clocks the protocol (D13). Re-ran the
+  quick sweep: clocks correct. It showed the timer problem (open question).
 
 ---
 
@@ -474,6 +499,10 @@ differently on CPU and GPU, so the CPU tests could never catch it.
   CUDA timing data.
 - **Is the split-half noise guard enough?** Revisit after the first noise table
   with correct clocks; the alternative is re-measuring the top five configs.
-- **Timer resolution for small kernels.** CUDA events may be too coarse for
-  the smallest quantizer shapes; CUDA graphs or CUPTI if the noise table says
-  so.
+- **Timer resolution for small kernels.** Confirmed by the second quick
+  sweep: 78% of medians sit on a 1.024 us grid. CUDA events time one small
+  quantizer kernel at 10.24 us; CUPTI, which reads the kernel's own start and
+  end on the GPU, at 4.78 us with ~32 ns resolution. Events include a roughly
+  constant launch overhead that compresses ratios toward 1, which would bias
+  the gate toward "fail" for small kernels. Proposed: time with CUPTI kernel
+  durations. Awaiting decision.

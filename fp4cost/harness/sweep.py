@@ -27,7 +27,7 @@ import pandas as pd
 import torch
 
 from .. import features
-from ..analysis import NVML_IDLE, clock_filter
+from ..analysis import CLOCK_FLOOR, NVML_IDLE, clock_filter
 from ..backends import Backend
 from ..inputs import input_kind, input_seed, make_input
 from ..kernels.gemm import gemm_bytes_moved, gemm_flops
@@ -58,6 +58,8 @@ class SweepOptions:
     nvml_every: int = 1         # NVML reading every N timed launches (1: one per sample, for the clock rule)
     clock_locked_mhz: int = 0   # the -lgc value if clocks are locked (the clock rule's reference), else 0
     check_seeds: int = 10       # inputs each config is checked on (index 0 is also the timing input)
+    warmup_min_s: float = 1.0   # keep the GPU busy at least this long before timing a shape...
+    warmup_max_s: float = 10.0  # ...and until it leaves its low-power state, or this cap
     max_configs: int | None = None  # random subset of the config space, for quick runs
 
 
@@ -249,6 +251,7 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
         for _ in range(opts.warmup):
             run(cfg)
     _sync()
+    warm = _warm_up(run, legal, flusher, telemetry, opts, dev.max_sm_clock_mhz) if legal else {"s": 0.0, "ok": True}
     schedule = [cfg for cfg in legal for _ in range(opts.reps)]
     rng.shuffle(schedule)
     samples = {c: [] for c in legal}
@@ -273,6 +276,8 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                "bytes": meta["bytes"], "flops": meta["flops"], "regime": meta["regime"],
                "gpu": dev.name, "capability": dev.capability, "sm_count": dev.sm_count,
                "attempt": attempt, "clock_locked_mhz": opts.clock_locked_mhz, "check_seeds": n_seeds,
+               "sm_clock_max_mhz": dev.max_sm_clock_mhz, "power_limit_w": dev.power_limit_w,
+               "warmup_s": round(warm["s"], 2), "block_pstate_max": block["pstate_max"],
                "block_throttle": block["throttle"], "block_clock_min": block["clock_min"],
                "block_clock_med": block["clock_med"], "block_clock_readings": block["n"]}
         if status[cfg] == "ok":
@@ -305,6 +310,31 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
     _empty_cache()
 
 
+def _warm_up(run, legal, flusher, telemetry, opts, max_clock) -> dict:
+    """Keep the GPU busy with this shape's kernels until it is out of its low-power state.
+
+    After ~15-30 s of compiling, the 5060 Ti sits in P8 at ~220 MHz and needs ~0.4 s of load
+    to ramp up, longer than a small shape's whole timing burst. Runs at least warmup_min_s and
+    until NVML reports P0-P2 and a clock above the floor, or warmup_max_s.
+    """
+    t0, i = time.time(), 0
+    ok = False
+    while True:
+        for _ in range(8):
+            if flusher is not None:
+                flusher()
+            run(legal[i % len(legal)])
+            i += 1
+        _sync()
+        t = telemetry.sample()
+        elapsed = time.time() - t0
+        pstate_ok = t.get("pstate", -1) < 0 or t["pstate"] <= 2
+        clock_ok = t.get("sm_clock_mhz", -1) <= 0 or max_clock <= 0 or t["sm_clock_mhz"] >= CLOCK_FLOOR * max_clock
+        ok = pstate_ok and clock_ok
+        if (elapsed >= opts.warmup_min_s and ok) or elapsed >= opts.warmup_max_s:
+            return {"s": elapsed, "ok": ok}
+
+
 def _save_failure(out_csv, backend, family, recipe, shape, index, cfgs, detail, run) -> str:
     """Save the input that made configs fail, so the failure can be reproduced and debugged."""
     root = os.path.join(os.path.dirname(out_csv) or ".", "failures")
@@ -330,10 +360,11 @@ def _clock_summary(readings: list[dict]) -> dict:
             if t.get("sm_clock_mhz", -1) > 0 and not (t.get("throttle", 0) > 0 and int(t["throttle"]) & NVML_IDLE)]
     busy.sort()
     known = any(t.get("throttle", -1) >= 0 for t in readings)
+    pstates = [t["pstate"] for t in readings if t.get("pstate", -1) >= 0]
     return {"throttle": (reasons & ~NVML_IDLE) if known else -1,
             "clock_min": busy[0] if busy else -1,
             "clock_med": busy[len(busy) // 2] if busy else -1,
-            "n": len(busy)}
+            "n": len(busy), "pstate_max": max(pstates) if pstates else -1}
 
 
 def _shapes_to_retime(out_csv, backend, family, recipe_tag, gpu, shapes) -> list[tuple[dict, str]]:
@@ -381,7 +412,8 @@ _COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode
            "median_a_us", "median_b_us", "n_regs", "n_spills", "shared_bytes", "threads_per_cta",
            "G", "occ_ctas_per_sm", "slots", "waves", "tail_ctas",
            "tail_util", "wave_eff", "sm_clock_min", "sm_clock_med", "throttle_reasons", "temp_max", "power_med",
-           "attempt", "clock_locked_mhz", "check_seeds", "block_throttle", "block_clock_min", "block_clock_med",
+           "attempt", "clock_locked_mhz", "check_seeds", "sm_clock_max_mhz", "power_limit_w", "warmup_s",
+           "block_pstate_max", "block_throttle", "block_clock_min", "block_clock_med",
            "block_clock_readings"]
 _SHAPE = {"quant": ["shape_M", "shape_K", "shape_source"], "had_quant": ["shape_M", "shape_K", "shape_source"],
           "gemm": ["shape_M", "shape_N", "shape_K", "shape_source"]}

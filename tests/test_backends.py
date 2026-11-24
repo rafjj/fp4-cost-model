@@ -163,8 +163,9 @@ def test_sweep_retimes_throttled_shape_once(tmp_path):
     out = str(tmp_path / "t.csv")
     shapes = [{"M": 128, "K": 256, "source": "llama8b_test"}]
     # first attempt: every reading throttled; the re-time is clean
-    sweep("quant", MX, shapes, cfgs, dev, out, SweepOptions(reps=4, warmup=1), backend=b,
-          telemetry=_FakeTelemetry(bad=1 + 2 * 4))
+    # readings in the first attempt: 1 warm-up (min 0 s) + 1 before timing + 2 configs x 4 reps
+    sweep("quant", MX, shapes, cfgs, dev, out, SweepOptions(reps=4, warmup=1, warmup_min_s=0), backend=b,
+          telemetry=_FakeTelemetry(bad=1 + 1 + 2 * 4))
     df = pd.read_csv(out)
     assert sorted(df["attempt"].unique()) == [1, 2]
     first, second = df[df["attempt"] == 1], df[df["attempt"] == 2]
@@ -222,3 +223,40 @@ def test_sweep_checks_every_seed_and_saves_failing_input(tmp_path):
     blob = torch.load(saved[0])
     assert blob["index"] == 3 and blob["configs"] == [bad]
     assert torch.equal(blob["inputs"]["x"], x3.cpu())
+
+
+class _ColdTelemetry:
+    """Idle (P8, 220 MHz) for the first `cold` readings, then P1 at 2600 MHz."""
+
+    def __init__(self, cold):
+        self.n, self.cold = 0, cold
+
+    def sample(self):
+        self.n += 1
+        cold = self.n <= self.cold
+        return {"sm_clock_mhz": 220 if cold else 2600, "mem_clock_mhz": 14000, "temp_c": 50, "power_w": 30.0,
+                "throttle": 0, "pstate": 8 if cold else 1}
+
+
+@gpu
+def test_warm_up_waits_for_the_gpu_to_leave_idle(tmp_path):
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    b, dev = get_backend("triton"), device_info()
+    cfgs = [c for c in b.config_space("quant", MX) if c.BLOCK_M <= 64][:2]
+    out = str(tmp_path / "t.csv")
+    tel = _ColdTelemetry(cold=5)
+    sweep("quant", MX, [{"M": 128, "K": 256, "source": "llama8b_test"}], cfgs, dev, out,
+          SweepOptions(reps=4, warmup=1, warmup_min_s=0, check_seeds=1), backend=b, telemetry=tel)
+    df = pd.read_csv(out)
+    assert (df["block_pstate_max"] == 1).all() and (df["block_clock_min"] == 2600).all()  # timed warm
+    assert (df["attempt"] == 1).all() and tel.n >= 6
+    assert (df["sm_clock_max_mhz"] == dev.max_sm_clock_mhz).all()
+
+
+def test_clock_floor_rejects_idle_clocks_even_when_the_whole_run_is_idle():
+    from fp4cost.analysis import CLOCK_FLOOR, block_invalid
+    bad, note = block_invalid(0, 247, 247, 3090)  # quick sweep: median and min both idle
+    assert bad and "max 3090" in note
+    assert not block_invalid(0, 2512, 2520, 3090)[0]  # hot, sustained load: normal
+    assert CLOCK_FLOOR * 3090 < 2400

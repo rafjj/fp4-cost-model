@@ -31,6 +31,10 @@ class DeviceInfo:
     triton: str
     cuda: str
     hostname: str
+    max_sm_clock_mhz: int = -1      # NVML's maximum; the card sustains less (5060 Ti: 3090 max, ~2500-2600 under load)
+    max_mem_clock_mhz: int = -1
+    power_limit_w: float = -1.0     # enforced limit; a rented host may set it below the default
+    default_power_limit_w: float = -1.0
 
     def as_dict(self):
         return asdict(self)
@@ -55,7 +59,29 @@ def device_info(index: int = 0) -> DeviceInfo:
         triton=triton.__version__,
         cuda=str(torch.version.cuda),
         hostname=platform.node(),
+        **_nvml_limits(index),
     )
+
+
+def _nvml_limits(index: int = 0) -> dict:
+    """Maximum clocks and power limits from NVML (no root needed); -1 where unavailable."""
+    out = {}
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        h = pynvml.nvmlDeviceGetHandleByIndex(index)
+        for key, fn in [("max_sm_clock_mhz", lambda: pynvml.nvmlDeviceGetMaxClockInfo(h, pynvml.NVML_CLOCK_SM)),
+                        ("max_mem_clock_mhz", lambda: pynvml.nvmlDeviceGetMaxClockInfo(h, pynvml.NVML_CLOCK_MEM)),
+                        ("power_limit_w", lambda: pynvml.nvmlDeviceGetEnforcedPowerLimit(h) / 1000.0),
+                        ("default_power_limit_w", lambda: pynvml.nvmlDeviceGetPowerManagementDefaultLimit(h) / 1000.0)]:
+            try:
+                out[key] = fn()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
 
 
 def _driver_version() -> str:
@@ -88,16 +114,22 @@ class Telemetry:
 
     def sample(self) -> dict:
         if not self.ok:
-            return {"sm_clock_mhz": -1, "mem_clock_mhz": -1, "temp_c": -1, "power_w": -1.0, "throttle": -1}
+            return {"sm_clock_mhz": -1, "mem_clock_mhz": -1, "temp_c": -1, "power_w": -1.0, "throttle": -1,
+                    "pstate": -1}
         nv, h = self._nv, self._h
         try:
             throttle = nv.nvmlDeviceGetCurrentClocksEventReasons(h)
         except Exception:
             throttle = -1
+        try:
+            pstate = nv.nvmlDeviceGetPerformanceState(h)  # 0 = max performance ... 8+ = idle
+        except Exception:
+            pstate = -1
         return {
             "sm_clock_mhz": nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM),
             "mem_clock_mhz": nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_MEM),
             "temp_c": nv.nvmlDeviceGetTemperature(h, nv.NVML_TEMPERATURE_GPU),
             "power_w": nv.nvmlDeviceGetPowerUsage(h) / 1000.0,
             "throttle": throttle,
+            "pstate": pstate,
         }

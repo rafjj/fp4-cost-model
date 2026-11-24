@@ -59,6 +59,11 @@ def main():
 
     backend = get_backend(args.backend)
     dev = device_info()
+    if 0 < dev.power_limit_w < dev.default_power_limit_w - 1:
+        print(f"WARNING: power limit {dev.power_limit_w:.0f} W is below the default {dev.default_power_limit_w:.0f} W "
+              f"(set by the host?). Results are only comparable to runs at the same limit.")
+    if args.locked_clock:
+        print(f"NOTE: --locked-clock {args.locked_clock}: the protocol runs unlocked; use this for diagnostics only.")
     gpu = re.sub(r"[^a-z0-9]+", "_", dev.name.lower()).strip("_")
     out = args.out or f"results/{backend.name}_{args.family}_{gpu}{'_quick' if args.quick else ''}.csv"
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)

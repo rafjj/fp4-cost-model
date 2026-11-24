@@ -91,10 +91,12 @@ pipeline works end to end.
    CUTLASS's sm_120 block-scaled GEMM.)
 3. ✅ FP4 vs BF16 correctness: every quantizer recipe bit-for-bit, both GEMMs
    within tolerance of the reference.
-4. Clock locking: `sudo nvidia-smi -lgc 2400,2400` (pick a value at or below
-   your card's sustained boost), confirm with `check_env.py`, undo with
-   `sudo nvidia-smi -rgc`. Pass the value to sweeps as `--locked-clock 2400`.
-   If it doesn't stick, the clock rule (below) still applies.
+4. ✅ Clocks: **every GPU runs unlocked** (decision D13 in the decision log).
+   Rented GPUs usually can't be locked, and locking fixes the SM clock but not
+   the memory clock, which shifts the compute/memory balance. Locking with
+   `sudo nvidia-smi -lgc` and `--locked-clock` is kept for diagnostics only.
+   Each run records the card's maximum clocks and power limit, and
+   `run_spread.py` warns if the power limit is below the default.
 5. Quick sweep to shake out the harness:
    `python scripts/run_spread.py --family quant --quick`, then
    `python scripts/analyze_spread.py results/triton_quant_*_quick.csv` and
@@ -125,15 +127,14 @@ Knobs for the MXFP4 GEMM first, then families A and B.
 MXFP4 GEMM first, both L2 regimes; then the other families and recipes.
 
 ```bash
-python scripts/run_spread.py --family gemm      --recipes mxfp4-rn --locked-clock 2400
-python scripts/run_spread.py --family gemm      --recipes nvfp4-rn --locked-clock 2400
-python scripts/run_spread.py --family quant     --recipes mxfp4-rn nvfp4-rn --locked-clock 2400
-python scripts/run_spread.py --family had_quant --recipes mxfp4-rn-h32 nvfp4-rn-h16 --locked-clock 2400
+python scripts/run_spread.py --family gemm      --recipes mxfp4-rn
+python scripts/run_spread.py --family gemm      --recipes nvfp4-rn
+python scripts/run_spread.py --family quant     --recipes mxfp4-rn nvfp4-rn
+python scripts/run_spread.py --family had_quant --recipes mxfp4-rn-h32 nvfp4-rn-h16
 python scripts/analyze_spread.py results/*.csv
 ```
 
-Drop `--locked-clock` if clocks aren't locked. Long runs go in tmux with output
-to `results/logs/`.
+Clocks stay unlocked. Long runs go in tmux with output to `results/logs/`.
 
 Run one family per process: a CUDA fault (illegal address) poisons the context
 for the rest of the run, and runs resume where they stopped. The gate
@@ -147,13 +148,17 @@ config's samples are split into interleaved halves (`median_a_us`,
 `median_b_us`), the oracle and static default are chosen on half A and scored
 on half B, and the unguarded `speedup_*_naive` numbers are printed alongside.
 
-**Clock rule** (fixed before data, `CLOCK_DROP` and `THROTTLE_BAD` in
-`fp4cost/analysis.py`). All configs of a shape are timed together as one
-block. A block is invalid if, during its timed samples (readings taken while
-the GPU reports idle are ignored), NVML reported power-cap, thermal or hardware
-slowdown throttling, or the lowest SM clock fell more than 5% below the
-reference: the locked clock if `--locked-clock` was given, otherwise the run's
-median clock. At the end of the sweep each invalid shape is re-timed once
+**Warm-up and clock rule** (fixed before data: `CLOCK_DROP`, `CLOCK_FLOOR`
+and `THROTTLE_BAD` in `fp4cost/analysis.py`). While a shape's configs compile,
+the GPU drops to its idle state (P8, about 220 MHz on the 5060 Ti) and needs
+about 0.4 s of load to ramp back up, longer than a small shape's whole timing.
+So before timing each shape, the sweep keeps the GPU busy with that shape's
+kernels for at least 1 s and until NVML reports P0-P2 (10 s cap). All configs
+of a shape are then timed together as one block. A block is invalid if, during
+its timed samples, NVML reported power-cap, thermal or hardware slowdown
+throttling, or the lowest SM clock fell more than 5% below the run's median
+clock, or below 50% of the card's maximum SM clock (which catches a run that is
+slow throughout). At the end of the sweep each invalid shape is re-timed once
 (`attempt` 2). A shape that is still invalid stays in the CSV, flagged, and is
 left out of the gate and the models. `analyze_spread.py` prints how many shapes
 were re-timed or excluded, and repeats the gate without the rule as a
@@ -287,7 +292,8 @@ CUTLASS or CUDA timing data**.
 
 - [x] Backend interface and `backend` CSV column (Triton is the first backend)
 - [x] Clock rule: throttle reasons + 5% clock drop, re-time once, flag
-- [ ] Clock locking and the quick sweep (week 1-2)
+- [x] Clocks: unlocked protocol, warm-up, absolute clock floor
+- [ ] Quick sweep with correct clocks, noise table (week 1-2)
 - [ ] Build QuTLASS and CUTLASS for sm_120 (week 1-2)
 - [ ] Nsight check of the occupancy estimate (week 3-4)
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)

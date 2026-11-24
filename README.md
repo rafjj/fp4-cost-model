@@ -9,10 +9,13 @@ with their knobs exposed, a measurement harness, the week-5 spread test with
 the gating rule, and a first cut of the RQ2 model comparison. It is meant to be
 read, run and then rewritten as you go.
 
-> **Status: written and tested on CPU only.** Every kernel passes its
-> correctness tests under the Triton interpreter, and the harness/analysis
-> pipeline runs end-to-end on a CPU smoke test. **Nothing has run on a GPU
-> yet**, so the first thing to do on the 5060 Ti is the week-1 checklist below.
+> **Status (2026-11-24): week 1 in progress on the 5060 Ti.** All quantizer
+> recipes match the reference bit-for-bit on the GPU, both GEMM formats (MXFP4
+> and NVFP4) pass and compile to the native block-scaled FP4 MMA
+> (`OMMA.SF...4X` in SASS), and the full test suite passes on the GPU. The
+> week-5 protocol (gate, noise guard, RQ2-RQ4 criteria) is committed. Not yet
+> done: clock locking, the quick sweep and noise table, Nsight profiling, so
+> **no timing data exists yet**.
 
 ## Layout
 
@@ -54,10 +57,12 @@ Without a GPU you can still run everything except timing:
 
 ## Week 1 checklist on the 5060 Ti
 
-1. `python scripts/check_env.py`. Expect `sm_120`, and OK for all quantizer
+1. ✅ `python scripts/check_env.py`. Expect `sm_120`, and OK for all quantizer
    recipes and both GEMM formats. Note the driver, CUDA and Triton versions in
    your run log.
-2. `python scripts/check_native_path.py`. **This decides family C.**
+2. ✅ `python scripts/check_native_path.py`. **This decides family C.**
+   Result: native for both formats (block-scaled MMA in SASS, dumps in
+   `results/asm/`), so family C stays on Triton.
    - `native (block_scale mma found)` and FP4 clearly faster than BF16: continue with Triton.
    - `LIKELY EMULATED`, or FP4 no faster than BF16: Triton is upcasting.
      Switch family C to CUTLASS's sm_120 block-scaled GEMM examples and expose
@@ -124,10 +129,10 @@ real data. Its numbers say nothing about the 5060 Ti.
 
 ## Known caveats and open decisions
 
-- **NVFP4 GEMM in Triton.** `tl.dot_scaled` is documented for E8M0 (MXFP4)
-  scales. The NVFP4 path passes E4M3 scales with 16-value groups, which recent
-  Triton accepts on some targets, but it is unverified on sm_120. If it fails,
-  use CUTLASS for NVFP4.
+- **NVFP4 GEMM in Triton (resolved).** `tl.dot_scaled` with E4M3 scales and
+  16-value groups works on sm_120 with Triton 3.9. Scales are passed as raw
+  uint8 and bitcast to E4M3 in the kernel, because Triton can't fill masked
+  lanes of an fp8 load with integer 0. It lowers to native `OMMA.SF...UE4M3.4X`.
 - **Interpreter artifacts** (CPU testing only, not kernel bugs): the
   interpreter rounds FP32 -> E4M3 incorrectly when a carry crosses a power of
   two, miscomputes BF16 `tl.dot`, and decodes `dot_scaled` scales as E8M0 only.
@@ -151,7 +156,7 @@ real data. Its numbers say nothing about the 5060 Ti.
 ## Not done yet (in plan order)
 
 - [ ] Column-wise (transposed) quantizer output for Wgrad, and the tensor-amax pass for NVFP4
-- [ ] CUTLASS backend for family C (needed if `check_native_path` says emulated)
+- [ ] CUTLASS backend for family C (not needed for now: `check_native_path` says native)
 - [ ] Split-K and persistent scheduling knobs for the GEMM
 - [ ] Fused quantize -> GEMM prologue (stretch)
 - [ ] Transfer pilot script: reuse a model fit on one GPU with k measurements on another

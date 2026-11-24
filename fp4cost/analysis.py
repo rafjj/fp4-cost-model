@@ -40,6 +40,8 @@ RQ2_K = 4
 RQ2_SHARE = 0.80
 # RQ3: the recipe matters if the best config for one recipe is more than RQ3_SLOWDOWN
 #      slower than the oracle under another recipe on at least RQ3_SHARE of shapes.
+#      Shapes where that config is illegal under the other recipe are a separate outcome
+#      (share_illegal) and do not count toward the verdict.
 RQ3_SLOWDOWN = 0.05
 RQ3_SHARE = 0.20
 # RQ4: transfer helps if a model fit on the 5060 Ti reaches within RQ4_REGRET of the oracle
@@ -158,22 +160,27 @@ def rq2_verdict(ev: pd.DataFrame) -> pd.DataFrame:
     """Apply the RQ2 criterion to models.evaluate() output.
 
     A method succeeds if, at some budget k <= RQ2_K, the share of held-out shapes with
-    regret <= RQ2_REGRET is at least RQ2_SHARE. evaluate()'s within_5pct column is that
-    share for RQ2_REGRET = 0.05; it is recomputed from per-shape regrets if the threshold moves.
+    regret <= RQ2_REGRET is at least RQ2_SHARE. evaluate() computes that share
+    (share_within) for its `within` threshold, which defaults to RQ2_REGRET.
     """
-    if RQ2_REGRET != 0.05:
-        raise ValueError("evaluate() reports within_5pct; add a matching column before changing RQ2_REGRET")
+    if not (ev["within"] == RQ2_REGRET).all():
+        raise ValueError(f"evaluate() was run with within={sorted(ev['within'].unique())}, not RQ2_REGRET={RQ2_REGRET}")
     ev = ev[ev["k"] <= RQ2_K]
-    best = ev.groupby("method")["within_5pct"].max()
+    best = ev.groupby("method")["share_within"].max()
     out = best.rename("best_share_within").reset_index()
     out["success"] = out["best_share_within"] >= RQ2_SHARE
     return out
 
 
-def rq3_table(df: pd.DataFrame) -> pd.DataFrame:
-    """RQ3: for each ordered recipe pair (src, dst) in a family, how often src's best config
-    is more than RQ3_SLOWDOWN slower than dst's oracle under dst. Config keys must name the
-    same kernel across recipes. Uses split-half choose/score when available.
+def rq3_detail(df: pd.DataFrame) -> pd.DataFrame:
+    """RQ3 per shape: for each ordered recipe pair (src, dst) in a family, src's best config and
+    how it does under dst. Config keys must name the same kernel across recipes. Uses
+    split-half choose/score when available.
+
+    When src's best config is illegal under dst (not ok for that shape), slowdown is NaN and
+    the shape is reported as a separate outcome, not counted toward RQ3. Those rows still keep
+    the performance data for later analysis: src_cfg_us_src (src's best config under src), dst_oracle_us, and a fallback,
+    src's best config among those legal under dst (fallback_config, fallback_slowdown).
     """
     ok = _with_shape_set(df[df["status"] == "ok"])
     rows = []
@@ -186,23 +193,51 @@ def rq3_table(df: pd.DataFrame) -> pd.DataFrame:
             for dst in sel:
                 if src == dst:
                     continue
-                shapes = sel[src].index.intersection(sel[dst].index)
-                if len(shapes) == 0:
-                    continue
-                src_best = sel[src].loc[shapes].idxmin(axis=1)
-                dst_best = sel[dst].loc[shapes].idxmin(axis=1)
-                slow = []
-                for s in shapes:
-                    t_src_cfg = score[dst].at[s, src_best[s]] if src_best[s] in score[dst].columns else math.nan
-                    t_oracle = score[dst].at[s, dst_best[s]]
-                    slow.append(t_src_cfg / t_oracle - 1)  # NaN if src's best is illegal under dst
-                slow = pd.Series(slow, index=shapes)
-                share = float((slow.fillna(math.inf) > RQ3_SLOWDOWN).mean())  # illegal counts as "matters"
-                rows.append({"family": fam, "regime": regime, "shape_set": sset, "src": src, "dst": dst,
-                             "n_shapes": len(shapes), "share_slower": round(share, 3),
-                             "slowdown_median": round(float(slow.median()), 3),
-                             "n_illegal": int(slow.isna().sum()), "noise_guarded": guarded,
-                             "recipe_matters": share >= RQ3_SHARE})
+                for s in sel[src].index.intersection(sel[dst].index):
+                    src_sel, dst_sel, dst_score = sel[src].loc[s], sel[dst].loc[s], score[dst].loc[s]
+                    src_cfg, dst_cfg = src_sel.idxmin(), dst_sel.idxmin()
+                    t_oracle = dst_score[dst_cfg]
+                    t_src_cfg = dst_score.get(src_cfg, math.nan)
+                    legal = bool(pd.notna(t_src_cfg))
+                    legal_dst = dst_score.index[dst_score.notna()]
+                    cand = src_sel.reindex(legal_dst).dropna()
+                    fb_cfg = cand.idxmin() if len(cand) else None
+                    fb_t = dst_score[fb_cfg] if fb_cfg is not None else math.nan
+                    rows.append({
+                        "family": fam, "regime": regime, "shape_set": sset, "src": src, "dst": dst,
+                        "shape": "x".join(str(v) for v in (s if isinstance(s, tuple) else (s,))),
+                        "src_config": src_cfg, "dst_config": dst_cfg, "legal_under_dst": legal,
+                        "src_cfg_us_src": score[src].at[s, src_cfg], "src_cfg_us_dst": t_src_cfg,
+                        "dst_oracle_us": t_oracle, "slowdown": t_src_cfg / t_oracle - 1,
+                        "fallback_config": fb_cfg, "fallback_us_dst": fb_t, "fallback_slowdown": fb_t / t_oracle - 1,
+                        "noise_guarded": guarded,
+                    })
+    return pd.DataFrame(rows)
+
+
+def rq3_table(df: pd.DataFrame, detail: pd.DataFrame | None = None) -> pd.DataFrame:
+    """RQ3: for each ordered recipe pair, the share of shapes where src's best config is more than
+    RQ3_SLOWDOWN slower than dst's oracle under dst, over the shapes where that config is legal
+    under dst. Illegal shapes are a separate outcome (n_illegal, share_illegal) and don't count
+    toward recipe_matters. share_slower_fallback (illegal configs replaced by src's best legal
+    config, over all shapes) is reported for comparison only."""
+    d = rq3_detail(df) if detail is None else detail
+    if d.empty:
+        return pd.DataFrame()
+    rows = []
+    for key, g in d.groupby(["family", "regime", "shape_set", "src", "dst"]):
+        legal, illegal = g[g["legal_under_dst"]], g[~g["legal_under_dst"]]
+        share = float((legal["slowdown"] > RQ3_SLOWDOWN).mean()) if len(legal) else math.nan
+        fb = g["slowdown"].fillna(g["fallback_slowdown"]).fillna(math.inf)
+        rows.append({**dict(zip(["family", "regime", "shape_set", "src", "dst"], key)),
+                     "n_shapes": len(g), "n_legal": len(legal), "share_slower": round(share, 3),
+                     "slowdown_median": round(float(legal["slowdown"].median()), 3),
+                     "n_illegal": len(illegal), "share_illegal": round(len(illegal) / len(g), 3),
+                     "fallback_slowdown_median_illegal": round(float(illegal["fallback_slowdown"].median()), 3)
+                     if len(illegal) else math.nan,
+                     "share_slower_fallback": round(float((fb > RQ3_SLOWDOWN).mean()), 3),
+                     "noise_guarded": bool(g["noise_guarded"].all()),
+                     "recipe_matters": bool(len(legal)) and share >= RQ3_SHARE})
     return pd.DataFrame(rows)
 
 

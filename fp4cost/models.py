@@ -25,6 +25,8 @@ from scipy.stats import kendalltau
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold
 
+from fp4cost.analysis import RQ2_REGRET
+
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 
 
@@ -107,8 +109,11 @@ def best_static(train: pd.DataFrame) -> str:
     return np.log(cand).mean().idxmin()
 
 
-def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: int = 0) -> pd.DataFrame:
-    """Leave-shapes-out evaluation. Returns one row per (method, k) with mean/median/p90 regret and tau."""
+def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: int = 0,
+             within: float = RQ2_REGRET) -> pd.DataFrame:
+    """Leave-shapes-out evaluation. Returns one row per (method, k) with mean/median/p90 regret,
+    the share of held-out shapes with regret <= `within` (share_within; the threshold is kept in
+    the `within` column) and tau."""
     df = df[df["status"] == "ok"].reset_index(drop=True)
     sc = _shape_cols(df)
     shape_id = df[sc].astype(str).agg("x".join, axis=1)
@@ -144,9 +149,10 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
         regret_mean=("regret", "mean"),
         regret_median=("regret", "median"),
         regret_p90=("regret", lambda s: s.quantile(0.9)),
-        within_5pct=("regret", lambda s: (s <= 0.05).mean()),
+        share_within=("regret", lambda s: (s <= within).mean()),
         tau_mean=("tau", "mean"),
     ).reset_index()
+    out.insert(out.columns.get_loc("share_within"), "within", within)
     return out
 
 

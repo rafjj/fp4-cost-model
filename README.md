@@ -91,7 +91,12 @@ thresholds live in `fp4cost/analysis.py` (`GATE_MEDIAN = 1.15`,
 `RQ4_*`). Commit any change to them **before** the run.
 
 Only the Llama layer shapes decide the gate; wave-boundary and probe shapes are
-reported as a separate `stress` shape set. The oracle is noise-guarded: each
+reported as a separate `stress` shape set.
+
+RQ3 reports a best config that is illegal under the other recipe as a separate
+outcome (`share_illegal`) and leaves it out of the verdict, but keeps the numbers: `results/rq3_detail.csv` has, per shape, the
+config's time under its own recipe, the other recipe's oracle, and the best
+legal fallback (`share_slower_fallback` in the summary table). The oracle is noise-guarded: each
 config's samples are split into interleaved halves (`median_a_us`,
 `median_b_us`), the oracle and static default are chosen on half A and scored
 on half B, and the unguarded `speedup_*_naive` numbers are printed alongside.
@@ -105,8 +110,8 @@ legality map.
 ## Weeks 6-9: models
 
 `fp4cost.models.evaluate(df)` runs leave-shapes-out cross-validation and
-reports regret at budget k, the share of shapes within 5% of the oracle, and
-Kendall tau for each method. Try it now on toy data:
+reports regret at budget k, the share of shapes within `RQ2_REGRET` of the
+oracle (`share_within`), and Kendall tau for each method. Try it now on toy data:
 
 ```python
 from fp4cost.synthetic import synthetic_gemm_sweep

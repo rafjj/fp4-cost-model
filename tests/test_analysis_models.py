@@ -1,6 +1,9 @@
 """Analysis + model pipeline on the toy simulator (CPU only, no Triton launches)."""
 
+import math
+
 import pandas as pd
+import pytest
 
 from fp4cost.analysis import legality_table, spread_table
 from fp4cost.models import evaluate
@@ -96,7 +99,95 @@ def test_rq3_detects_recipe_dependent_best_config():
 
 def test_rq2_and_rq4_verdicts():
     from fp4cost.analysis import rq2_verdict, rq4_verdict
-    ev = pd.DataFrame({"method": ["m", "m", "r"], "k": [2, 8, 4], "within_5pct": [0.85, 0.99, 0.5]})
+    ev = pd.DataFrame({"method": ["m", "m", "r"], "k": [2, 8, 4], "within": 0.05, "share_within": [0.85, 0.99, 0.5]})
     v = rq2_verdict(ev).set_index("method")
     assert v.loc["m", "success"] and not v.loc["r", "success"]  # k=8 doesn't count, k=2 does
+    with pytest.raises(ValueError):
+        rq2_verdict(ev.assign(within=0.10))  # evaluated at a different threshold than RQ2_REGRET
     assert rq4_verdict(4, 8) and not rq4_verdict(5, 8)
+
+
+def test_evaluate_share_within_follows_threshold():
+    from fp4cost.models import evaluate
+    from fp4cost.synthetic import synthetic_gemm_sweep
+    df = synthetic_gemm_sweep()
+    loose, tight = evaluate(df, budgets=(1,), within=0.5), evaluate(df, budgets=(1,), within=0.0)
+    assert (loose["within"] == 0.5).all() and (loose["share_within"] >= tight["share_within"]).all()
+
+
+def test_rq3_illegal_is_separate_outcome_with_fallback():
+    from fp4cost.analysis import rq3_detail, rq3_table
+    rows = []
+    for m in (128, 256, 512):  # mxfp4's best "a" is illegal under nvfp4; nvfp4's next best is "b"
+        rows += [_row(m, "a", 10.0, recipe="mxfp4-rn"), _row(m, "b", 11.0, recipe="mxfp4-rn"),
+                 _row(m, "b", 10.0, recipe="nvfp4-rn"), _row(m, "c", 9.0, recipe="nvfp4-rn")]
+    rows += [_row(1024, "a", 10.0, recipe="mxfp4-rn"), _row(1024, "a", 10.0, recipe="nvfp4-rn"),
+             _row(1024, "c", 10.2, recipe="nvfp4-rn")]  # one shape where "a" is legal and fine
+    d = rq3_detail(pd.DataFrame(rows))
+    ill = d[(d["src"] == "mxfp4-rn") & ~d["legal_under_dst"]]
+    assert len(ill) == 3 and (ill["fallback_config"] == "b").all()
+    assert (ill["src_cfg_us_src"] == 10.0).all() and ill["fallback_slowdown"].round(3).eq(0.111).all()
+    t = rq3_table(pd.DataFrame(rows)).set_index("src")
+    r = t.loc["mxfp4-rn"]
+    assert r["n_illegal"] == 3 and r["share_illegal"] == 0.75 and r["n_legal"] == 1
+    assert r["share_slower"] == 0.0 and not r["recipe_matters"]  # illegal shapes don't count
+    assert r["share_slower_fallback"] == 0.75  # the 11% fallbacks would be "slower"
+
+
+def test_rq3_split_halves_choose_on_a_score_on_b():
+    from fp4cost.analysis import rq3_detail, rq3_table
+    # Half A picks mxfp4's "a"; the plain medians would pick "b", which is 2x slower under nvfp4.
+    rows = []
+    for m in (128, 256, 512):
+        rows += [_row(m, "a", 12.0, recipe="mxfp4-rn", a=10.0, b=12.0),
+                 _row(m, "b", 11.0, recipe="mxfp4-rn", a=11.0, b=11.0),
+                 _row(m, "a", 10.0, recipe="nvfp4-rn", a=10.0, b=10.0),
+                 _row(m, "b", 20.0, recipe="nvfp4-rn", a=20.0, b=20.0)]
+    d = rq3_detail(pd.DataFrame(rows))
+    fwd = d[d["src"] == "mxfp4-rn"]
+    assert (fwd["src_config"] == "a").all() and fwd["noise_guarded"].all()
+    assert (fwd["src_cfg_us_src"] == 12.0).all()  # scored on half B, not the 10.0 it was chosen on
+    r = rq3_table(pd.DataFrame(rows)).set_index("src").loc["mxfp4-rn"]
+    assert r["share_slower"] == 0.0 and not r["recipe_matters"] and bool(r["noise_guarded"])
+
+
+def test_rq3_pair_with_no_legal_shapes():
+    from fp4cost.analysis import rq3_table
+    rows = []
+    for m in (128, 256, 512):  # the recipes share no config at all
+        rows += [_row(m, "a", 10.0, recipe="mxfp4-rn"), _row(m, "b", 10.0, recipe="nvfp4-rn")]
+    t = rq3_table(pd.DataFrame(rows))
+    assert len(t) == 2
+    assert (t["n_legal"] == 0).all() and (t["share_illegal"] == 1.0).all()
+    assert t["share_slower"].map(math.isnan).all() and not t["recipe_matters"].any()
+
+
+def test_analyze_spread_script_end_to_end(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rows = []
+    for m, src in [(128, "llama8b_qkv"), (256, "llama8b_qkv"), (512, "llama8b_mlp"), (4608, "wave_boundary")]:
+        rows += [_row(m, "a", 10.0, source=src, recipe="mxfp4-rn", a=10.0, b=10.0),
+                 _row(m, "b", 30.0, source=src, recipe="mxfp4-rn", a=30.0, b=30.0),
+                 _row(m, "b", 10.0, source=src, recipe="nvfp4-rn", a=10.0, b=10.0),
+                 _row(m, "c", 12.0, source=src, recipe="nvfp4-rn", a=12.0, b=12.0),
+                 {**_row(m, "a", math.nan, source=src, recipe="nvfp4-rn"), "status": "compile_error"}]
+    df = pd.DataFrame(rows)
+    df["iqr_us"] = 0.1
+    csv = tmp_path / "gemm_test.csv"
+    df.to_csv(csv, index=False)
+
+    out = subprocess.run([sys.executable, os.path.join(root, "scripts", "analyze_spread.py"), str(csv)],
+                         cwd=tmp_path, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert "== RQ3" in out.stdout and "share_illegal" in out.stdout and "Verdict" in out.stdout
+
+    detail = pd.read_csv(tmp_path / "results" / "rq3_detail.csv")
+    fwd = detail[detail["src"] == "mxfp4-rn"]
+    assert len(fwd) == 4 and not fwd["legal_under_dst"].any() and (fwd["fallback_config"] == "b").all()
+    summary = json.load(open(tmp_path / "results" / "spread_summary.json"))
+    llama = [r for r in summary["rq3"] if r["src"] == "mxfp4-rn" and r["shape_set"] == "llama"][0]
+    assert llama["n_illegal"] == 3 and llama["share_illegal"] == 1.0 and llama["recipe_matters"] is False

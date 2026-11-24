@@ -20,7 +20,7 @@ import pandas as pd  # noqa: E402
 
 from fp4cost.analysis import (  # noqa: E402
     GATE_MEDIAN, GATE_P90, GATE_SET, RQ2_K, RQ2_REGRET, RQ2_SHARE, RQ3_SHARE, RQ3_SLOWDOWN, RQ4_MAX_FRACTION,
-    RQ4_REGRET, legality_table, noise_table, rq3_table, spread_table,
+    RQ4_REGRET, legality_table, noise_table, rq3_detail, rq3_table, spread_table,
 )
 
 
@@ -47,12 +47,15 @@ def main():
     print(spread[cols].to_string(index=False))
 
     print(f"\nSuccess criteria (fixed before data): RQ2 within {RQ2_REGRET:.0%} at k<={RQ2_K} on >={RQ2_SHARE:.0%} "
-          f"of shapes; RQ3 >{RQ3_SLOWDOWN:.0%} slower on >={RQ3_SHARE:.0%} of shapes; "
+          f"of shapes; RQ3 >{RQ3_SLOWDOWN:.0%} slower on >={RQ3_SHARE:.0%} of legal shapes; "
           f"RQ4 within {RQ4_REGRET:.0%} with <={RQ4_MAX_FRACTION:.0%} of scratch measurements")
-    rq3 = rq3_table(df)
+    rq3_rows = rq3_detail(df)
+    rq3 = rq3_table(df, rq3_rows)
     if not rq3.empty:
         print("\n== RQ3: does the best config change with the recipe? ==")
         print(rq3.to_string(index=False))
+        print("  (share_slower is over shapes where src's best config is legal under dst; illegal shapes are\n"
+              "   share_illegal, a separate outcome; share_slower_fallback is for comparison only)")
 
     gating = spread[spread["shape_set"].isin([GATE_SET, "unlabelled"])]
     passed = gating[gating["gate_pass"].astype(bool)]
@@ -70,7 +73,8 @@ def main():
     with open("results/spread_summary.json", "w") as f:
         json.dump({"spread": spread.to_dict(orient="records"), "rq3": rq3.to_dict(orient="records")},
                   f, indent=2, default=str)
-    print("\nwrote results/spread_summary.json")
+    rq3_rows.to_csv("results/rq3_detail.csv", index=False)
+    print("\nwrote results/spread_summary.json and results/rq3_detail.csv")
 
 
 if __name__ == "__main__":

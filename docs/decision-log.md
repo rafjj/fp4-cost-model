@@ -44,7 +44,8 @@ exists, and every change is recorded here.
 | D14 | 2026-11-24 | Warm the GPU up before timing; absolute clock floor at 65% of max; every reading counts | done |
 | D15 | 2026-11-24 | Fixed seeds; check correctness on 10 inputs per config; fuzz in pytest | done `6eaf5a1` |
 | D16 | 2026-11-24 | The NVFP4 mismatch was a reference bug: compute scales with true division | done `4c83aa8` |
-| D17 | 2026-11-24 | Time kernels with CUPTI kernel durations instead of CUDA events | done |
+| D17 | 2026-11-24 | Time kernels with CUPTI kernel durations instead of CUDA events | done `600394e` |
+| D18 | 2026-11-24 | Keep 30 repetitions per config; the split-half noise guard is enough | done |
 
 ---
 
@@ -526,7 +527,50 @@ second quick sweep 78% of the medians sat exactly on a 1.024 us grid.
   exactly 8.192 us; best-to-worst spread 2.76x with CUPTI vs 2.00x with events
   (quantizer), 2.64x vs 2.43x (NVFP4 GEMM); no medians on the 1 us grid.
 
-**Status.** Done.
+**Status.** Done, `600394e`.
+
+---
+
+### D18. Keep 30 repetitions per config
+
+**In short.** We measured how precise the timings are with 5 to 60 repetitions
+per config. With the default of 30, a config's median is within about 1% of
+its true value, and picking the fastest config by those medians costs at most
+1.7%. Doubling to 60 would not change any conclusion, so 30 stays.
+
+**Why.** The number of repetitions sets the sweep's precision and length. It
+had to be checked against the effects we care about (15% for the gate, 5% for
+RQ2) before week 5.
+
+**Details.**
+- `scripts/reps_study.py`: 5 shapes (MXFP4 quantizer M = 128, 512, 4096 with
+  K = 4096; MXFP4 GEMM 128x4096x4096 and 2048x4096x4096), 16 random legal
+  configs each, 120 samples per config under the real harness conditions
+  (correctness check, warm-up, L2 flush, random order, CUPTI). The median of
+  all 120 is the reference; each config's samples are cut into consecutive
+  chunks of R, as if the run had used R reps.
+- At R = 30:
+  - median error (chunk median vs reference): 0.66-0.93% for the small
+    quantizer shapes, 0.20% for the large one, 0.03-0.24% for the GEMMs;
+  - selection regret (true time of the config picked from one chunk vs the
+    true best): mean 0-0.44%, worst 1.74% (the smallest quantizer shape, where
+    several configs are nearly tied);
+  - oracle optimism (how much faster the naive best looks than the true best):
+    at most 0.26%.
+- Even R = 10 keeps median errors under 1.8% and the worst regret at 1.74%.
+  R = 60 halves the median error but costs twice the timing time, and the
+  errors are already far below 5%.
+- Timing cost per shape at R = 30 over the whole config space: about 4-5 s for
+  the quantizers, 11-20 s for the GEMMs, against about a minute of compiling.
+- This also answers an open question: the naive oracle is only 0.26% too
+  optimistic at R = 30, so the split-half guard has little to correct. It
+  stays as cheap insurance.
+- Limits: noise within one run only. Day-to-day variation (another
+  temperature, another boot) is not measured yet; repeating a few shapes on
+  another day would cover it. Per-sample noise is higher (relative IQR 5-6%
+  on small kernels), but the median of 30 averages most of it away.
+
+**Status.** Done. `--reps 30` (the default) is kept; `--quick` keeps 10.
 
 ---
 
@@ -566,6 +610,8 @@ second quick sweep 78% of the medians sat exactly on a 1.024 us grid.
   exclusion (D14).
 - Switched timing to CUPTI kernel durations and removed the extra kernels the
   wrappers launched inside timed calls (D17).
+- Quick sweep with all fixes: correct, warm, CUPTI-timed.
+- Reps study: 30 repetitions per config is plenty (D18).
 
 ---
 
@@ -573,5 +619,6 @@ second quick sweep 78% of the medians sat exactly on a 1.024 us grid.
 
 - **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
   CUDA timing data.
-- **Is the split-half noise guard enough?** Revisit after the first noise table
-  with correct clocks; the alternative is re-measuring the top five configs.
+- **Day-to-day reproducibility.** The reps study measured noise within one
+  run. Re-time a few shapes on another day to see how much medians move
+  between runs (matters for RQ4, where cards are measured on different days).

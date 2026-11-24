@@ -32,12 +32,14 @@ fp4cost/
   features.py         G, occupancy, waves, tail utilisation, roofline, L2 regime
   analysis.py         RQ1: oracle vs best static config, the gating rule, legality map
   models.py           RQ2: static / random / GBDT / GBDT+physics / wave model, leave-shapes-out
+  report.py           HTML monitor: gate, spread, legality, noise, telemetry charts
   synthetic.py        toy wave-structured simulator, only for developing analysis code
 scripts/
   check_env.py        day 1: GPU, versions, clocks, small correctness check
   check_native_path.py  is dot_scaled native FP4 or a BF16 emulation? (PTX/SASS + speed)
   run_spread.py       week 5: sweep shapes x configs (--backend), append to results/*.csv (resumable)
   analyze_spread.py   apply the gate, print legality + noise + spread tables
+  report.py           render results/*.csv as results/report.html (charts; --demo to preview)
 tests/                reference, kernels (GPU or interpreter), backends + sweep, analysis + models
 ```
 
@@ -114,6 +116,12 @@ outcome (`share_illegal`) and leaves it out of the verdict, but keeps the
 numbers: `results/rq3_detail.csv` has, per shape, the config's time under its
 own recipe, the other recipe's oracle, and the best legal fallback
 (`share_slower_fallback` in the summary table).
+
+**Monitoring a run.** `python scripts/report.py` renders every CSV in
+`results/` as `results/report.html`: a self-contained page (no server or
+network) with the gate verdict, speedup vs the gate lines, per-shape spread,
+legality map, noise histograms, and clock/temperature over the run. Re-run it
+as the sweep writes rows; `--demo` previews it on toy data.
 
 Each CSV row is one (shape, config): status (`ok`, `wrong`, `compile_error`,
 `runtime_error`, `not_applicable`), median/p10/p90/IQR in microseconds, the

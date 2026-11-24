@@ -21,7 +21,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from .analysis import (GATE_MEDIAN, GATE_P90, GATE_SET, RQ3_SHARE, RQ3_SLOWDOWN, _shape_cols, _times,
+from .analysis import (CLOCK_DROP, GATE_MEDIAN, clock_table, GATE_P90, GATE_SET, RQ3_SHARE, RQ3_SLOWDOWN, _shape_cols, _times,
                        _with_shape_set, rq3_table, spread_table)
 
 STATUS_ORDER = ["ok", "wrong", "compile_error", "runtime_error", "not_applicable"]
@@ -458,8 +458,12 @@ def build_report(df: pd.DataFrame, sources: list[str], demo: bool = False, bare:
                           legality_chart(df), "legality"))
     if not ok.empty:
         parts.append(_section("Measurement noise", "", noise_charts(ok), "noise"))
+        ct = clock_table(df)
         parts.append(_section("Clocks and temperature", "Drops in clock or a climbing temperature during a run "
-                              "show up here before they show up as noise.", telemetry_charts(df), "telemetry"))
+                              f"show up here before they show up as noise. Clock rule: a shape is re-timed once, "
+                              f"then left out of the analysis, if NVML reported power or thermal throttling or the "
+                              f"clock fell more than {CLOCK_DROP:.0%} below the reference.",
+                              table(ct, list(ct.columns)) + telemetry_charts(df), "telemetry"))
         rq3 = rq3_table(df)
         if not rq3.empty:
             parts.append(_section(

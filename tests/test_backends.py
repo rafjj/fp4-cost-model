@@ -138,3 +138,56 @@ def test_run_spread_has_backend_flag():
     out = subprocess.run([sys.executable, os.path.join(root, "scripts", "run_spread.py"), "--help"],
                          capture_output=True, text=True)
     assert out.returncode == 0 and "--backend" in out.stdout
+
+
+class _FakeTelemetry:
+    """Reports thermal throttling for the first `bad` readings, then a clean clock."""
+
+    def __init__(self, bad):
+        self.n, self.bad = 0, bad
+
+    def sample(self):
+        self.n += 1
+        throttled = self.n <= self.bad
+        return {"sm_clock_mhz": 2000 if throttled else 2700, "mem_clock_mhz": 14000, "temp_c": 60,
+                "power_w": 100.0, "throttle": 0x40 if throttled else 0}
+
+
+@gpu
+def test_sweep_retimes_throttled_shape_once(tmp_path):
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    from fp4cost.analysis import apply_clock_rule
+    b, dev = get_backend("triton"), device_info()
+    cfgs = [c for c in b.config_space("quant", MX) if c.BLOCK_M <= 64][:2]
+    out = str(tmp_path / "t.csv")
+    shapes = [{"M": 128, "K": 256, "source": "llama8b_test"}]
+    # first attempt: every reading throttled; the re-time is clean
+    sweep("quant", MX, shapes, cfgs, dev, out, SweepOptions(reps=4, warmup=1), backend=b,
+          telemetry=_FakeTelemetry(bad=1 + 2 * 4))
+    df = pd.read_csv(out)
+    assert sorted(df["attempt"].unique()) == [1, 2]
+    first, second = df[df["attempt"] == 1], df[df["attempt"] == 2]
+    assert (first["block_throttle"] == 0x40).all() and (second["block_throttle"] == 0).all()
+    assert (second["block_clock_min"] == 2700).all()
+    assert len(apply_clock_rule(df)) == 2 and (apply_clock_rule(df)["attempt"] == 2).all()
+
+    # a second sweep call doesn't re-time again
+    sweep("quant", MX, shapes, cfgs, dev, out, SweepOptions(reps=4, warmup=1), backend=b,
+          telemetry=_FakeTelemetry(bad=0))
+    assert len(pd.read_csv(out)) == 4
+
+
+@gpu
+def test_sweep_flags_shape_still_throttled_after_retime(tmp_path):
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    from fp4cost.analysis import apply_clock_rule, clock_filter
+    b, dev = get_backend("triton"), device_info()
+    cfgs = [c for c in b.config_space("quant", MX) if c.BLOCK_M <= 64][:2]
+    out = str(tmp_path / "t.csv")
+    sweep("quant", MX, [{"M": 128, "K": 256, "source": "llama8b_test"}], cfgs, dev, out,
+          SweepOptions(reps=4, warmup=1), backend=b, telemetry=_FakeTelemetry(bad=10**6))
+    df = pd.read_csv(out)
+    assert df["attempt"].max() == 2  # re-timed exactly once
+    assert not clock_filter(df)["clock_valid"].any() and apply_clock_rule(df).empty

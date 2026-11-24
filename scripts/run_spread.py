@@ -47,6 +47,8 @@ def main():
     ap.add_argument("--max-configs", type=int, default=None, help="random subset of the config space")
     ap.add_argument("--quick", action="store_true", help="3 shapes, 20 configs, 10 reps")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--locked-clock", type=int, default=0, metavar="MHZ",
+                    help="the clock set with nvidia-smi -lgc, if any: the clock rule's reference")
     args = ap.parse_args()
 
     defaults = {"quant": ["mxfp4-rn", "nvfp4-rn"], "had_quant": ["mxfp4-rn-h32", "nvfp4-rn-h16"],
@@ -63,7 +65,8 @@ def main():
     with open(out.replace(".csv", "_device.json"), "w") as f:
         json.dump(dev.as_dict(), f, indent=2)
 
-    opts = SweepOptions(reps=args.reps, l2=args.l2, max_configs=args.max_configs)
+    opts = SweepOptions(reps=args.reps, l2=args.l2, max_configs=args.max_configs,
+                        clock_locked_mhz=args.locked_clock)
     shapes = gemm_shapes(dev.sm_count) if args.family == "gemm" else quant_shapes(dev.sm_count)
     if args.quick:
         shapes = shapes[:3]

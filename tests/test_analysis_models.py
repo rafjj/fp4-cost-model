@@ -191,3 +191,51 @@ def test_analyze_spread_script_end_to_end(tmp_path):
     summary = json.load(open(tmp_path / "results" / "spread_summary.json"))
     llama = [r for r in summary["rq3"] if r["src"] == "mxfp4-rn" and r["shape_set"] == "llama"][0]
     assert llama["n_illegal"] == 3 and llama["share_illegal"] == 1.0 and llama["recipe_matters"] is False
+
+
+# ------------------------------------------------------------------ clock rule
+
+def _clk(m, attempt=1, throttle=0, cmin=2400, cmed=2400, locked=0, t=10.0):
+    r = _row(m, "a", t)
+    r.update(backend="triton", gpu="g", attempt=attempt, block_throttle=throttle, block_clock_min=cmin,
+             block_clock_med=cmed, clock_locked_mhz=locked)
+    return r
+
+
+def test_clock_rule_throttle_and_drop():
+    from fp4cost.analysis import clock_filter
+    rows = [_clk(128), _clk(256, throttle=0x20), _clk(512, cmin=2300), _clk(1024, cmin=2270),
+            _clk(2048, throttle=0x1 | 0x2)]  # idle + app-clock bits are not "bad"
+    f = clock_filter(pd.DataFrame(rows)).set_index("shape_M")
+    assert f.loc[128, "clock_valid"] and f.loc[512, "clock_valid"] and f.loc[2048, "clock_valid"]
+    assert not f.loc[256, "clock_valid"] and "sw_thermal" in f.loc[256, "clock_note"]
+    assert not f.loc[1024, "clock_valid"]  # 2270 < 95% of the 2400 median
+
+
+def test_clock_rule_uses_locked_clock_as_reference():
+    from fp4cost.analysis import clock_filter
+    rows = [_clk(m, cmin=2500, cmed=2500, locked=2700) for m in (128, 256, 512)]
+    assert not clock_filter(pd.DataFrame(rows))["clock_valid"].any()  # 2500 < 95% of 2700
+    rows = [_clk(m, cmin=2600, cmed=2600, locked=2700) for m in (128, 256, 512)]
+    assert clock_filter(pd.DataFrame(rows))["clock_valid"].all()
+
+
+def test_clock_rule_latest_attempt_wins_and_flags_repeat_failures():
+    from fp4cost.analysis import apply_clock_rule, clock_filter, clock_table
+    rows = [_clk(128), _clk(256, throttle=0x4, t=99.0), _clk(256, attempt=2, t=10.0),
+            _clk(512, throttle=0x4), _clk(512, attempt=2, throttle=0x8)]
+    df = pd.DataFrame(rows)
+    f = clock_filter(df).set_index("shape_M")
+    assert len(f) == 3 and f.loc[256, "attempt"] == 2 and f.loc[256, "median_us"] == 10.0
+    assert f.loc[256, "clock_valid"] and not f.loc[512, "clock_valid"]
+    assert sorted(apply_clock_rule(df)["shape_M"]) == [128, 256]
+    assert len(apply_clock_rule(df, enabled=False)) == 3
+    t = clock_table(df).iloc[0]
+    assert (t["n_shapes"], t["n_invalid"], t["n_retimed"]) == (3, 1, 2)
+
+
+def test_clock_rule_ignores_unknown_clocks_and_old_data():
+    from fp4cost.analysis import clock_filter
+    assert clock_filter(pd.DataFrame([_row(128, "a", 10.0)]))["clock_valid"].all()  # no clock columns
+    rows = [_clk(128, throttle=-1, cmin=-1, cmed=-1)]  # NVML unavailable
+    assert clock_filter(pd.DataFrame(rows))["clock_valid"].all()

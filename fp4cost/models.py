@@ -25,7 +25,7 @@ from scipy.stats import kendalltau
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold
 
-from fp4cost.analysis import RQ2_REGRET
+from fp4cost.analysis import RQ2_REGRET, apply_clock_rule
 
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 
@@ -116,6 +116,7 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     the `within` column) and tau."""
     if "backend" in df.columns and df["backend"].nunique() > 1:
         raise ValueError(f"evaluate() is per backend; got {sorted(df['backend'].unique())}")
+    df = apply_clock_rule(df)
     df = df[df["status"] == "ok"].reset_index(drop=True)
     sc = _shape_cols(df)
     shape_id = df[sc].astype(str).agg("x".join, axis=1)

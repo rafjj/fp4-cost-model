@@ -53,6 +53,21 @@ RQ3_SHARE = 0.20
 RQ4_REGRET = 0.05
 RQ4_MAX_FRACTION = 0.5
 
+# Clock rule (plan: "drop runs where clocks fall below a set threshold"), fixed before data.
+# A shape's timing block (all its configs, timed together) is invalid if, during its timed
+# samples and ignoring readings taken while the GPU reported idle:
+#   * NVML reported a throttle reason in THROTTLE_BAD_MASK, or
+#   * the lowest SM clock was more than CLOCK_DROP below the reference clock: the locked
+#     clock if the run had one (clock_locked_mhz > 0), else the median block clock over the run.
+# Invalid shapes are re-timed once at the end of the sweep (attempt 2). A shape still invalid
+# is kept in the CSV, flagged, and left out of the gate and models; the gate is also printed
+# without the filter as a robustness check.
+CLOCK_DROP = 0.05
+NVML_IDLE = 0x1
+THROTTLE_BAD = {"sw_power_cap": 0x4, "hw_slowdown": 0x8, "sw_thermal": 0x20, "hw_thermal": 0x40,
+                "hw_power_brake": 0x80}
+THROTTLE_BAD_MASK = sum(THROTTLE_BAD.values())
+
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 GATE_SET = "llama"
 
@@ -79,12 +94,88 @@ def _with_shape_set(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+CLOCK_RUN_KEYS = ["backend", "family", "recipe", "gpu"]
+_SHAPE_KEY = SHAPE_COLS
+
+
+def clock_reference(block_clock_med: pd.Series, locked_mhz: pd.Series) -> float:
+    """The reference SM clock for one run: the locked clock if set, else the median block clock."""
+    locked = locked_mhz[locked_mhz > 0] if locked_mhz is not None else pd.Series(dtype=float)
+    if len(locked):
+        return float(locked.iloc[0])
+    med = block_clock_med[block_clock_med > 0]
+    return float(med.median()) if len(med) else math.nan
+
+
+def block_invalid(throttle: int, clock_min: float, ref: float) -> tuple[bool, str]:
+    """Apply the clock rule to one shape block. Unknown clocks (no non-idle reading) pass."""
+    reasons = [n for n, bit in THROTTLE_BAD.items() if int(throttle) > 0 and int(throttle) & bit]
+    if reasons:
+        return True, "throttle: " + "+".join(reasons)
+    if clock_min > 0 and ref > 0 and clock_min < (1 - CLOCK_DROP) * ref:
+        return True, f"clock {clock_min:.0f} MHz < {1 - CLOCK_DROP:.0%} of {ref:.0f} MHz"
+    return False, ""
+
+
+def clock_filter(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep each shape's latest timing attempt and add clock_valid / clock_note.
+
+    Rows without clock-rule columns (older CSVs, synthetic data) are kept as valid.
+    """
+    need = {"attempt", "block_throttle", "block_clock_min", "block_clock_med"}
+    df = df.copy()
+    if not need <= set(df.columns):
+        if "attempt" not in df.columns:
+            df["attempt"] = 1
+        df["clock_valid"], df["clock_note"] = True, ""
+        return df
+    keys = [k for k in CLOCK_RUN_KEYS if k in df.columns]
+    shape = [c for c in _SHAPE_KEY if c in df.columns and df[c].notna().any()]
+    df["attempt"] = df["attempt"].fillna(1)
+    last = df.groupby(keys + shape, dropna=False)["attempt"].transform("max")
+    df = df[df["attempt"] == last].copy()
+    df["clock_valid"], df["clock_note"] = True, ""
+    locked = df["clock_locked_mhz"] if "clock_locked_mhz" in df.columns else None
+    for _, g in df.groupby(keys, dropna=False):
+        blocks = g.drop_duplicates(shape)
+        ref = clock_reference(blocks["block_clock_med"], None if locked is None else blocks["clock_locked_mhz"])
+        for idx, b in blocks.iterrows():
+            if pd.isna(b["block_throttle"]):
+                continue
+            bad, note = block_invalid(b["block_throttle"], b["block_clock_min"], ref)
+            if bad:
+                same = (g[shape] == b[shape]).all(axis=1)
+                df.loc[same[same].index, ["clock_valid", "clock_note"]] = [False, note]
+    return df
+
+
+def apply_clock_rule(df: pd.DataFrame, enabled: bool = True) -> pd.DataFrame:
+    """Rows the analysis uses: latest attempt per shape, minus clock-invalid shapes if enabled."""
+    df = clock_filter(df)
+    return df[df["clock_valid"]] if enabled else df
+
+
+def clock_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Shapes per run: timed, re-timed, and still invalid under the clock rule."""
+    f = clock_filter(df)
+    keys = [k for k in CLOCK_RUN_KEYS if k in f.columns]
+    shape = [c for c in _SHAPE_KEY if c in f.columns and f[c].notna().any()]
+    blocks = f.drop_duplicates(keys + shape)
+    out = blocks.groupby(keys, dropna=False).agg(
+        n_shapes=("clock_valid", "size"), n_invalid=("clock_valid", lambda v: int((~v).sum())),
+        n_retimed=("attempt", lambda a: int((a > 1).sum())))
+    return out.reset_index()
+
+
 def _has_halves(g: pd.DataFrame) -> bool:
     return {"median_a_us", "median_b_us"} <= set(g.columns) and g[["median_a_us", "median_b_us"]].notna().all().all()
 
 
-def spread_table(df: pd.DataFrame, group_cols=("backend", "family", "recipe", "regime", "shape_set")) -> pd.DataFrame:
-    """One row per group. gate_pass is set only for the Llama shape set (None elsewhere)."""
+def spread_table(df: pd.DataFrame, group_cols=("backend", "family", "recipe", "regime", "shape_set"),
+                 clock_rule: bool = True) -> pd.DataFrame:
+    """One row per group. gate_pass is set only for the Llama shape set (None elsewhere).
+    clock_rule=False keeps clock-invalid shapes (the robustness check)."""
+    df = apply_clock_rule(df, clock_rule)
     ok = _with_shape_set(df[df["status"] == "ok"])
     rows = []
     for key, g in ok.groupby(list(group_cols)):
@@ -191,6 +282,7 @@ def rq3_detail(df: pd.DataFrame) -> pd.DataFrame:
     the performance data for later analysis: src_cfg_us_src (src's best config under src), dst_oracle_us, and a fallback,
     src's best config among those legal under dst (fallback_config, fallback_slowdown).
     """
+    df = apply_clock_rule(df)
     ok = _with_shape_set(df[df["status"] == "ok"])
     rows = []
     for (be, fam, regime, sset), g in ok.groupby(["backend", "family", "regime", "shape_set"]):

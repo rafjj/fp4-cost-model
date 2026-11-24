@@ -23,9 +23,11 @@ import time
 import traceback
 from dataclasses import dataclass
 
+import pandas as pd
 import torch
 
 from .. import features
+from ..analysis import NVML_IDLE, clock_filter
 from ..backends import Backend
 from ..kernels.gemm import gemm_bytes_moved, gemm_flops
 from ..kernels.quantize import quant_bytes_moved
@@ -52,7 +54,8 @@ class SweepOptions:
     warmup: int = 3
     l2: str = "cold"            # "cold" (flush before each sample) or "warm"
     seed: int = 0
-    nvml_every: int = 10        # sample clocks/temp every N timed launches
+    nvml_every: int = 1         # NVML reading every N timed launches (1: one per sample, for the clock rule)
+    clock_locked_mhz: int = 0   # the -lgc value if clocks are locked (the clock rule's reference), else 0
     max_configs: int | None = None  # random subset of the config space, for quick runs
 
 
@@ -148,105 +151,164 @@ def sweep(
     opts: SweepOptions = SweepOptions(),
     *,
     backend: Backend,
+    telemetry: Telemetry | None = None,
 ):
+    """Time every config on every shape, then re-time once any shape the clock rule rejects."""
     if family not in backend.families:
         raise ValueError(f"backend {backend.name!r} has no {family!r} kernels")
     fields = csv_fields(backend, family)
     rng = random.Random(opts.seed)
-    telemetry = Telemetry()
+    telemetry = telemetry or Telemetry()
     flusher = L2Flusher(dev.l2_bytes) if opts.l2 == "cold" else None
-    devd = dev.as_dict()
     if opts.max_configs and len(configs) > opts.max_configs:
         configs = rng.sample(configs, opts.max_configs)
 
-    write_header = not os.path.exists(out_csv)
-    fh = open(out_csv, "a", newline="")
-    writer = None
-
     done = _done_shapes(out_csv, fields, backend.name, family, recipe.tag())
-    shapes = [s for s in shapes if _shape_key(s) not in done]
+    todo = [s for s in shapes if _shape_key(s) not in done]
     if done:
-        print(f"resuming: {len(done)} shapes already in {out_csv}, {len(shapes)} to go")
-    rng.shuffle(shapes)
-    for si, shape in enumerate(shapes):
-        t0 = time.time()
-        setup = _setup_quant if family in ("quant", "had_quant") else _setup_gemm
-        try:
-            run, check, meta, grid_of = setup(backend, family, shape, recipe, dev)
-        except torch.cuda.OutOfMemoryError:
-            print(f"[{si+1}/{len(shapes)}] {shape}: OOM building inputs, skipped")
-            _empty_cache()
-            continue
+        print(f"resuming: {len(done)} shapes already in {out_csv}, {len(todo)} to go")
+    rng.shuffle(todo)
+    ctx = dict(family=family, recipe=recipe, configs=configs, dev=dev, opts=opts, backend=backend,
+               telemetry=telemetry, flusher=flusher, rng=rng, out_csv=out_csv, fields=fields)
+    for si, shape in enumerate(todo):
+        _measure_shape(shape, attempt=1, label=f"{si + 1}/{len(todo)}", **ctx)
 
-        # ---- pass 1: legality + correctness (the sm_120 legality map)
-        status, detail, compiled = {}, {}, {}
-        for cfg in configs:
-            try:
-                _, ck = run(cfg)
-                ok, msg = check(cfg)
-                status[cfg], detail[cfg], compiled[cfg] = ("ok" if ok else "wrong"), msg, ck
-            except AssertionError as e:  # config does not tile this shape (e.g. K % BLOCK_K != 0)
-                status[cfg], detail[cfg] = "not_applicable", str(e)[:160]
-            except Exception as e:  # OutOfResources, compile errors, illegal launches
-                name = type(e).__name__
-                kind = "compile_error" if ("Resources" in name or "Compil" in name) else "runtime_error"
-                status[cfg], detail[cfg] = kind, f"{name}: {str(e).splitlines()[0][:160] if str(e) else ''}"
-                if kind == "runtime_error":
-                    traceback.print_exc(limit=1)
-                    _sync()
+    # ---- clock rule: re-time, once, every shape of this run that it rejects
+    retime = _shapes_to_retime(out_csv, backend.name, family, recipe.tag(), dev.name, shapes)
+    if retime:
+        print(f"re-timing {len(retime)} shape(s) rejected by the clock rule")
+    for si, (shape, why) in enumerate(retime):
+        print(f"  {_shape_key(shape)}: {why}")
+        _measure_shape(shape, attempt=2, label=f"retime {si + 1}/{len(retime)}", **ctx)
 
-        legal = [c for c in configs if status[c] == "ok"]
 
-        # ---- pass 2: timing, (config, rep) in random order
-        for cfg in legal:
-            for _ in range(opts.warmup):
-                run(cfg)
-        _sync()
-        schedule = [cfg for cfg in legal for _ in range(opts.reps)]
-        rng.shuffle(schedule)
-        samples = {c: [] for c in legal}
-        clocks = {c: [] for c in legal}
-        last_tel = telemetry.sample()
-        for i, cfg in enumerate(schedule):
-            samples[cfg].append(time_once(lambda: run(cfg), flusher))
-            if i % opts.nvml_every == 0:
-                last_tel = telemetry.sample()
-            clocks[cfg].append(last_tel)
-
-        # ---- write rows
-        for cfg in configs:
-            row = {"backend": backend.name, "family": family, "recipe": recipe.tag(), **{f"shape_{k}": v for k, v in shape.items()},
-                   "config": cfg.key(), **{f"cfg_{k}": v for k, v in cfg.as_dict().items()},
-                   "status": status[cfg], "detail": detail[cfg], "l2_mode": opts.l2,
-                   "bytes": meta["bytes"], "flops": meta["flops"], "regime": meta["regime"],
-                   "gpu": dev.name, "capability": dev.capability, "sm_count": dev.sm_count}
-            if status[cfg] == "ok":
-                s = Summary.of(samples[cfg])
-                ki = backend.kernel_info(compiled[cfg], cfg)
-                occ = features.ctas_per_sm(ki.threads_per_cta // 32, ki.n_regs, max(ki.shared_bytes, 0), devd)
-                wf = features.wave_features(grid_of(cfg), occ, dev.sm_count)
-                tel = clocks[cfg]
-                row.update(median_us=s.median_us, p10_us=s.p10_us, p90_us=s.p90_us, iqr_us=s.iqr_us, n=s.n,
-                           median_a_us=s.median_a_us, median_b_us=s.median_b_us,
-                           n_regs=ki.n_regs, n_spills=ki.n_spills, shared_bytes=ki.shared_bytes,
-                           threads_per_cta=ki.threads_per_cta, **wf,
-                           sm_clock_min=min(t["sm_clock_mhz"] for t in tel),
-                           sm_clock_med=sorted(t["sm_clock_mhz"] for t in tel)[len(tel) // 2],
-                           temp_max=max(t["temp_c"] for t in tel),
-                           power_med=sorted(t["power_w"] for t in tel)[len(tel) // 2])
-            if writer is None:
-                writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
-                if write_header:
-                    writer.writeheader()
-            writer.writerow(row)
-        fh.flush()
-        n_ok = len(legal)
-        best = min((Summary.of(samples[c]).median_us for c in legal), default=float("nan"))
-        print(f"[{si+1}/{len(shapes)}] {backend.name} {family} {recipe.tag()} {shape}: "
-              f"{n_ok}/{len(configs)} legal, best {best:.1f} us, {time.time()-t0:.0f}s")
-        del run, check
+def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts, backend, telemetry, flusher,
+                   rng, out_csv, fields):
+    t0 = time.time()
+    setup = _setup_quant if family in ("quant", "had_quant") else _setup_gemm
+    try:
+        run, check, meta, grid_of = setup(backend, family, shape, recipe, dev)
+    except torch.cuda.OutOfMemoryError:
+        print(f"[{label}] {shape}: OOM building inputs, skipped")
         _empty_cache()
-    fh.close()
+        return
+
+    # ---- pass 1: legality + correctness (the sm_120 legality map)
+    status, detail, compiled = {}, {}, {}
+    for cfg in configs:
+        try:
+            _, ck = run(cfg)
+            ok, msg = check(cfg)
+            status[cfg], detail[cfg], compiled[cfg] = ("ok" if ok else "wrong"), msg, ck
+        except AssertionError as e:  # config does not tile this shape (e.g. K % BLOCK_K != 0)
+            status[cfg], detail[cfg] = "not_applicable", str(e)[:160]
+        except Exception as e:  # OutOfResources, compile errors, illegal launches
+            name = type(e).__name__
+            kind = "compile_error" if ("Resources" in name or "Compil" in name) else "runtime_error"
+            status[cfg], detail[cfg] = kind, f"{name}: {str(e).splitlines()[0][:160] if str(e) else ''}"
+            if kind == "runtime_error":
+                traceback.print_exc(limit=1)
+                _sync()
+
+    legal = [c for c in configs if status[c] == "ok"]
+
+    # ---- pass 2: timing, (config, rep) in random order, one NVML reading per sample
+    for cfg in legal:
+        for _ in range(opts.warmup):
+            run(cfg)
+    _sync()
+    schedule = [cfg for cfg in legal for _ in range(opts.reps)]
+    rng.shuffle(schedule)
+    samples = {c: [] for c in legal}
+    readings = {c: [] for c in legal}
+    tel = telemetry.sample()
+    for i, cfg in enumerate(schedule):
+        samples[cfg].append(time_once(lambda: run(cfg), flusher))
+        if i % opts.nvml_every == 0:
+            tel = telemetry.sample()
+        readings[cfg].append(tel)
+
+    block = _clock_summary([t for c in legal for t in readings[c]])
+
+    # ---- write rows
+    devd = dev.as_dict()
+    rows = []
+    for cfg in configs:
+        row = {"backend": backend.name, "family": family, "recipe": recipe.tag(),
+               **{f"shape_{k}": v for k, v in shape.items()},
+               "config": cfg.key(), **{f"cfg_{k}": v for k, v in cfg.as_dict().items()},
+               "status": status[cfg], "detail": detail[cfg], "l2_mode": opts.l2,
+               "bytes": meta["bytes"], "flops": meta["flops"], "regime": meta["regime"],
+               "gpu": dev.name, "capability": dev.capability, "sm_count": dev.sm_count,
+               "attempt": attempt, "clock_locked_mhz": opts.clock_locked_mhz,
+               "block_throttle": block["throttle"], "block_clock_min": block["clock_min"],
+               "block_clock_med": block["clock_med"], "block_clock_readings": block["n"]}
+        if status[cfg] == "ok":
+            s = Summary.of(samples[cfg])
+            ki = backend.kernel_info(compiled[cfg], cfg)
+            occ = features.ctas_per_sm(ki.threads_per_cta // 32, ki.n_regs, max(ki.shared_bytes, 0), devd)
+            wf = features.wave_features(grid_of(cfg), occ, dev.sm_count)
+            mine = _clock_summary(readings[cfg])
+            tl = readings[cfg]
+            row.update(median_us=s.median_us, p10_us=s.p10_us, p90_us=s.p90_us, iqr_us=s.iqr_us, n=s.n,
+                       median_a_us=s.median_a_us, median_b_us=s.median_b_us,
+                       n_regs=ki.n_regs, n_spills=ki.n_spills, shared_bytes=ki.shared_bytes,
+                       threads_per_cta=ki.threads_per_cta, **wf,
+                       sm_clock_min=mine["clock_min"], sm_clock_med=mine["clock_med"],
+                       throttle_reasons=mine["throttle"],
+                       temp_max=max(t["temp_c"] for t in tl),
+                       power_med=sorted(t["power_w"] for t in tl)[len(tl) // 2])
+        rows.append(row)
+    write_header = not os.path.exists(out_csv)
+    with open(out_csv, "a", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+        if write_header:
+            writer.writeheader()
+        writer.writerows(rows)
+    best = min((Summary.of(samples[c]).median_us for c in legal), default=float("nan"))
+    clock = f", clock min {block['clock_min']:.0f} MHz" if block["clock_min"] > 0 else ""
+    print(f"[{label}] {backend.name} {family} {recipe.tag()} {shape}: "
+          f"{len(legal)}/{len(configs)} legal, best {best:.1f} us{clock}, {time.time() - t0:.0f}s")
+    del run, check
+    _empty_cache()
+
+
+def _clock_summary(readings: list[dict]) -> dict:
+    """SM clock over readings the GPU did not report as idle, and the OR of throttle reasons
+    (idle bit removed). clock_min/clock_med are -1 when no usable reading exists."""
+    reasons = 0
+    for t in readings:
+        if t.get("throttle", -1) > 0:
+            reasons |= int(t["throttle"])
+    busy = [t["sm_clock_mhz"] for t in readings
+            if t.get("sm_clock_mhz", -1) > 0 and not (t.get("throttle", 0) > 0 and int(t["throttle"]) & NVML_IDLE)]
+    busy.sort()
+    known = any(t.get("throttle", -1) >= 0 for t in readings)
+    return {"throttle": (reasons & ~NVML_IDLE) if known else -1,
+            "clock_min": busy[0] if busy else -1,
+            "clock_med": busy[len(busy) // 2] if busy else -1,
+            "n": len(busy)}
+
+
+def _shapes_to_retime(out_csv, backend, family, recipe_tag, gpu, shapes) -> list[tuple[dict, str]]:
+    """Shapes of this run whose only attempt the clock rule rejects."""
+    if not os.path.exists(out_csv):
+        return []
+    df = pd.read_csv(out_csv)
+    df = df[(df["backend"] == backend) & (df["family"] == family) & (df["recipe"] == recipe_tag) & (df["gpu"] == gpu)]
+    if df.empty:
+        return []
+    f = clock_filter(df)
+    bad = f[(~f["clock_valid"]) & (f["attempt"] == 1)]
+    by_key = {_shape_key(s): s for s in shapes}
+    out = []
+    for _, r in bad.drop_duplicates([c for c in ("shape_M", "shape_N", "shape_K") if c in bad]).iterrows():
+        key = tuple(int(r[f"shape_{k}"]) for k in ("M", "N", "K") if f"shape_{k}" in r and pd.notna(r[f"shape_{k}"]))
+        shape = by_key.get(key) or {**{k: int(r[f"shape_{k}"]) for k in ("M", "N", "K")
+                                       if f"shape_{k}" in r and pd.notna(r[f"shape_{k}"])},
+                                    "source": r.get("shape_source", "")}
+        out.append((shape, r["clock_note"]))
+    return out
 
 
 def _shape_key(shape: dict) -> tuple:
@@ -272,7 +334,9 @@ _COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode
            "gpu", "capability", "sm_count", "median_us", "p10_us", "p90_us", "iqr_us", "n",
            "median_a_us", "median_b_us", "n_regs", "n_spills", "shared_bytes", "threads_per_cta",
            "G", "occ_ctas_per_sm", "slots", "waves", "tail_ctas",
-           "tail_util", "wave_eff", "sm_clock_min", "sm_clock_med", "temp_max", "power_med"]
+           "tail_util", "wave_eff", "sm_clock_min", "sm_clock_med", "throttle_reasons", "temp_max", "power_med",
+           "attempt", "clock_locked_mhz", "block_throttle", "block_clock_min", "block_clock_med",
+           "block_clock_readings"]
 _SHAPE = {"quant": ["shape_M", "shape_K", "shape_source"], "had_quant": ["shape_M", "shape_K", "shape_source"],
           "gemm": ["shape_M", "shape_N", "shape_K", "shape_source"]}
 

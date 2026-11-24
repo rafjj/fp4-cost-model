@@ -20,7 +20,7 @@ import pandas as pd  # noqa: E402
 
 from fp4cost.analysis import (  # noqa: E402
     GATE_MEDIAN, GATE_P90, GATE_SET, RQ2_K, RQ2_REGRET, RQ2_SHARE, RQ3_SHARE, RQ3_SLOWDOWN, RQ4_MAX_FRACTION,
-    RQ4_REGRET, legality_table, noise_table, rq3_detail, rq3_table, spread_table,
+    RQ4_REGRET, CLOCK_DROP, clock_table, legality_table, noise_table, rq3_detail, rq3_table, spread_table,
 )
 
 
@@ -36,6 +36,9 @@ def main():
     print("== Legality (status counts per family/recipe) ==")
     print(legality_table(df).to_string(index=False))
 
+    print(f"\n== Clock rule: shapes throttled or > {CLOCK_DROP:.0%} below the reference clock ==")
+    print(clock_table(df).to_string(index=False))
+
     print("\n== Measurement noise: relative IQR of each (shape, config) ==")
     print(noise_table(df).round(3).to_string(index=False))
 
@@ -45,6 +48,15 @@ def main():
             "speedup_median", "speedup_p90", "speedup_max", "speedup_median_naive", "speedup_p90_naive",
             "gate_pass", "note"]
     print(spread[cols].to_string(index=False))
+    raw = spread_table(df, clock_rule=False)
+    changed = (raw[["speedup_median", "speedup_p90", "gate_pass"]].reset_index(drop=True)
+               .compare(spread[["speedup_median", "speedup_p90", "gate_pass"]].reset_index(drop=True))
+               if len(raw) == len(spread) else None)
+    if changed is None or not changed.empty:
+        print("\n  Robustness check, without the clock rule (clock-invalid shapes kept):")
+        print(raw[cols].to_string(index=False))
+    else:
+        print("  (same result without the clock rule)")
 
     print(f"\nSuccess criteria (fixed before data): RQ2 within {RQ2_REGRET:.0%} at k<={RQ2_K} on >={RQ2_SHARE:.0%} "
           f"of shapes; RQ3 >{RQ3_SLOWDOWN:.0%} slower on >={RQ3_SHARE:.0%} of legal shapes; "

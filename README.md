@@ -3,8 +3,9 @@
 Measuring how much kernel configuration matters for FP4 block-scaled kernels on
 consumer Blackwell (sm_120), and whether a wave-aware cost model can pick
 near-optimal configs from a few measurements. The study covers three kernel
-backends: **Triton** (in place), **CUTLASS** (planned, the CUDA reference point)
-and **hand-written CUDA** (planned), see below.
+backends: **Triton** (in place), **CUTLASS + QuTLASS** (planned, the CUDA
+reference point) and **hand-written CUDA** (planned), see below. The plan is
+the "Revised Plan" doc (Nov 2, 2026); the timeline below follows it.
 
 This is the **week 0 starter**: correct reference quantizers, Triton kernels
 with their knobs exposed, a measurement harness, the week-5 spread test with
@@ -15,9 +16,9 @@ read, run and then rewritten as you go.
 > recipes match the reference bit-for-bit on the GPU, both GEMM formats (MXFP4
 > and NVFP4) pass and compile to the native block-scaled FP4 MMA
 > (`OMMA.SF...4X` in SASS), and the full test suite passes on the GPU. The
-> week-5 protocol (gate, noise guard, RQ2-RQ4 criteria) is committed. Not yet
-> done: clock locking, the quick sweep and noise table, Nsight profiling, so
-> **no timing data exists yet**.
+> week-5 protocol (gate, noise guard, clock rule, RQ2-RQ4 criteria) is
+> committed. Not yet done: clock locking, the quick sweep and noise table,
+> Nsight profiling, building QuTLASS/CUTLASS, so **no timing data exists yet**.
 
 ## Layout
 
@@ -60,39 +61,77 @@ pytest tests/                        # on the GPU
 Without a GPU you can still run everything except timing:
 `TRITON_INTERPRET=1 pytest tests/` (about a minute).
 
-## Week 1 checklist on the 5060 Ti
+## Timeline
+
+Twelve weeks, six phases, one gate (from the plan). **Go deep before wide:** the
+MXFP4 GEMM (family C) goes through the gate and the models first, since that is
+where spread is most likely; families A/B and the other recipes join once that
+pipeline works end to end.
+
+| Weeks | Phase | Status |
+|---|---|---|
+| 1-2 | Setup and native-path check | in progress |
+| 3-4 | Knobs and harness | mostly in place (from week 0) |
+| 5 | Spread test, then the **gate** | protocol frozen, not run |
+| 6-9 | Dataset and models | analysis code ready, no data |
+| 10-11 | Transfer pilot (first thing to cut) | not started |
+| 12 | Write-up | not started |
+
+### Weeks 1-2: setup and native-path check
 
 1. ✅ `python scripts/check_env.py`. Expect `sm_120`, and OK for all quantizer
    recipes and both GEMM formats. Note the driver, CUDA and Triton versions in
    your run log.
-2. ✅ `python scripts/check_native_path.py`. **This decides family C.**
-   Result: native for both formats (block-scaled MMA in SASS, dumps in
-   `results/asm/`), so family C stays on Triton.
-   - `native (block_scale mma found)` and FP4 clearly faster than BF16: continue with Triton.
-   - `LIKELY EMULATED`, or FP4 no faster than BF16: Triton is upcasting.
-     Switch family C to CUTLASS's sm_120 block-scaled GEMM examples and expose
-     the same knobs there. Families A/B are unaffected.
-   - NVFP4 failing to compile is plausible (see caveats); MXFP4 alone is enough
-     to start.
-3. Try clock locking: `sudo nvidia-smi -lgc 2400,2400` (pick a value at or
-   below your card's sustained boost), confirm with `check_env.py`, and undo
-   with `sudo nvidia-smi -rgc`. If it doesn't stick, rely on the NVML filtering.
-4. Quick sweep to shake out the harness:
-   `python scripts/run_spread.py --family quant --quick` then
-   `python scripts/analyze_spread.py results/quant_*_quick.csv`.
-   Look at the noise table: if the relative IQR is near the spread you're trying
-   to measure, increase `--reps` before anything else.
-5. Profile 3-4 configs in Nsight Compute and compare achieved occupancy and
+2. ✅ `python scripts/check_native_path.py`: SASS check plus FP4 vs BF16 speed.
+   Native for both formats (block-scaled MMA in SASS, dumps in `results/asm/`),
+   so family C stays on Triton. Still to record: the FP4 vs BF16 speed with
+   clocks locked. (Had it said `LIKELY EMULATED`, family C would have moved to
+   CUTLASS's sm_120 block-scaled GEMM.)
+3. ✅ FP4 vs BF16 correctness: every quantizer recipe bit-for-bit, both GEMMs
+   within tolerance of the reference.
+4. Clock locking: `sudo nvidia-smi -lgc 2400,2400` (pick a value at or below
+   your card's sustained boost), confirm with `check_env.py`, undo with
+   `sudo nvidia-smi -rgc`. Pass the value to sweeps as `--locked-clock 2400`.
+   If it doesn't stick, the clock rule (below) still applies.
+5. Quick sweep to shake out the harness:
+   `python scripts/run_spread.py --family quant --quick`, then
+   `python scripts/analyze_spread.py results/triton_quant_*_quick.csv` and
+   `python scripts/report.py`. Look at the noise table: if the relative IQR is
+   near the spread you're trying to measure, increase `--reps`.
+6. Build QuTLASS and CUTLASS for sm_120 (`-arch=sm_120a`) and run their
+   sm_120 FP4 examples: the starting point for the `cutlass` backend.
+7. Profile 3-4 configs in Nsight Compute and compare achieved occupancy and
    DRAM throughput with `features.py`'s estimates.
 
-## Week 5: the spread test
+### Weeks 3-4: knobs and harness
+
+Knobs for the MXFP4 GEMM first, then families A and B.
+
+- ✅ Harness: L2 flush, NVML logging (one reading per sample), randomized
+  (config, repetition) order, correctness on every config before timing.
+- ✅ Protocol: split-half noise guard, Llama shapes gate / wave shapes as
+  stress test, L2 regimes, clock rule, thresholds and RQ criteria frozen in
+  `fp4cost/analysis.py`.
+- ✅ GEMM knobs: tile M/N/K, stages, warps, swizzle (`GROUP_M`).
+- ❌ GEMM knob: split-K.
+- ✅ Quantizer knobs: block size, rows per CTA, warps. ❌ Vector width.
+- Validate `features.py`'s occupancy estimate in Nsight on a handful of configs
+  before relying on it.
+
+### Week 5: the spread test
+
+MXFP4 GEMM first, both L2 regimes; then the other families and recipes.
 
 ```bash
-python scripts/run_spread.py --family quant     --recipes mxfp4-rn nvfp4-rn
-python scripts/run_spread.py --family had_quant --recipes mxfp4-rn-h32 nvfp4-rn-h16
-python scripts/run_spread.py --family gemm      --recipes mxfp4-rn nvfp4-rn
+python scripts/run_spread.py --family gemm      --recipes mxfp4-rn --locked-clock 2400
+python scripts/run_spread.py --family gemm      --recipes nvfp4-rn --locked-clock 2400
+python scripts/run_spread.py --family quant     --recipes mxfp4-rn nvfp4-rn --locked-clock 2400
+python scripts/run_spread.py --family had_quant --recipes mxfp4-rn-h32 nvfp4-rn-h16 --locked-clock 2400
 python scripts/analyze_spread.py results/*.csv
 ```
+
+Drop `--locked-clock` if clocks aren't locked. Long runs go in tmux with output
+to `results/logs/`.
 
 Run one family per process: a CUDA fault (illegal address) poisons the context
 for the rest of the run, and runs resume where they stopped. The gate
@@ -105,6 +144,18 @@ reported as a separate `stress` shape set. The oracle is noise-guarded: each
 config's samples are split into interleaved halves (`median_a_us`,
 `median_b_us`), the oracle and static default are chosen on half A and scored
 on half B, and the unguarded `speedup_*_naive` numbers are printed alongside.
+
+**Clock rule** (fixed before data, `CLOCK_DROP` and `THROTTLE_BAD` in
+`fp4cost/analysis.py`). All configs of a shape are timed together as one
+block. A block is invalid if, during its timed samples (readings taken while
+the GPU reports idle are ignored), NVML reported power-cap, thermal or hardware
+slowdown throttling, or the lowest SM clock fell more than 5% below the
+reference: the locked clock if `--locked-clock` was given, otherwise the run's
+median clock. At the end of the sweep each invalid shape is re-timed once
+(`attempt` 2). A shape that is still invalid stays in the CSV, flagged, and is
+left out of the gate and the models. `analyze_spread.py` prints how many shapes
+were re-timed or excluded, and repeats the gate without the rule as a
+robustness check.
 
 **Backends are analysed separately.** The gate and RQ1-RQ3 apply per backend,
 and configs are never compared across backends. `run_spread.py --backend`
@@ -129,44 +180,17 @@ compiled kernel's registers, spills and shared memory, wave features, and clock,
 temperature and power during its samples. The non-`ok` rows are the sm_120
 legality map.
 
-## CUDA backends (planned)
+### Weeks 6-9: dataset and models
 
-Two CUDA backends join Triton, for the same families and recipes, all measured
-with the same harness and checked against the same reference:
+From the plan: an early two-hour check on a rented RTX 5090 in week 6 (do the
+wave features carry over to a different SM count?), the recipe sweep (RQ3),
+and the model comparison (RQ2): best static, tritonBLAS-style analytic (k = 0),
+random at budget k, WaveTune-style piecewise bilinear, GBDT with and without
+wave/byte features, exhaustive oracle. Post an early dataset or blog post by
+week 8 (scoop risk). Metrics: speedup over static (median, p90), regret at
+top-k, measurements to within 5% of the oracle, Kendall tau, decision latency
+(us per shape); per-shape Triton autotuning reported as cost in GPU-seconds.
 
-- **`cutlass`: the reference point.** Kernels built on CUTLASS/CuTe, with their
-  knobs (tile shape, stages, schedule, ...) exposed as the config space. They
-  show what a mature library reaches on sm_120. Maintained with Claude.
-- **`cuda`: hand-written kernels.** Designed and written by hand, partly to
-  build CUDA expertise, then compared against `cutlass` and `triton` in this
-  harness.
-
-Shared plan:
-
-1. A PyTorch extension per backend, built with `nvcc -arch=sm_120a -O3
-   -lineinfo`, exposing the quantizer and GEMM launches with their knobs as
-   runtime or template parameters (one instantiation per config).
-2. `fp4cost/backends/cutlass.py` and `fp4cost/backends/cuda.py` implementing
-   the `Backend` interface: config space, launches, grid size, and
-   registers/spills/shared memory from `cudaFuncGetAttributes` (or
-   `cuobjdump --dump-resource-usage`).
-3. The same checks as Triton: bit-for-bit against `reference.py` for
-   round-to-nearest, every config checked before it is timed.
-4. **Quantizer first** (families A/B: simplest, memory-bound), then the
-   block-scaled GEMM (family C). CUTLASS's sm_120 block-scaled GEMM examples
-   cover family C directly; for the quantizer, the `cutlass` reference is a
-   CuTe-based kernel, since CUTLASS ships FP4 quantization mainly inside GEMM
-   epilogues rather than as a stand-alone kernel (to confirm against the
-   installed CUTLASS version).
-
-**New research question (RQ5, draft):** does what we learn about one backend
-transfer to the others? For example, a cost model fit on Triton configs
-reaching near-oracle CUTLASS/CUDA configs with few measurements, and whether the
-same shapes are config-sensitive on every backend. The exact wording and
-success criterion (`RQ5_*` in `fp4cost/analysis.py`) must be fixed **before any
-CUTLASS or CUDA timing data**.
-
-## Weeks 6-9: models
 
 `fp4cost.models.evaluate(df)` runs leave-shapes-out cross-validation and
 reports regret at budget k, the share of shapes within `RQ2_REGRET` of the
@@ -180,6 +204,56 @@ print(evaluate(synthetic_gemm_sweep()))
 
 The toy simulator exists only so the analysis code can be developed before
 real data. Its numbers say nothing about the 5060 Ti.
+
+### Weeks 10-11: transfer pilot (RQ4)
+
+3-4 rented sm_120 cards with different SM counts and L2 sizes: how many
+measurements on a new GPU reach within 5% of the oracle, compared with starting
+from scratch. The first thing to cut if the schedule slips.
+
+### Week 12: write-up
+
+End-to-end check (one full linear layer, forward and backward, selected configs
+vs defaults, so the kernel-level gains are shown to survive), public repo with
+one-command reproduction, open dataset with NVML logs, the sm_120 legality map,
+blog post. Check whether vLLM issue #21014 (Triton NVFP4 GEMM fallback for
+sm_120) is still open and offer a PR with the tuned GEMM.
+
+## CUDA backends (planned)
+
+Two CUDA backends join Triton, for the same families and recipes, all measured
+with the same harness and checked against the same reference:
+
+- **`cutlass`: the reference point.** Existing sm_120 kernels with their knobs
+  exposed as the config space, as the plan recommends ("the contribution is the
+  knobs, the harness and the dataset, not the kernels"): CUTLASS's sm_120
+  block-scaled GEMM examples for family C, and QuTLASS's `fusedQuantize` and
+  fused Hadamard kernels (built on CUTLASS) for families A and B. They show what
+  a mature library reaches on sm_120. Maintained with Claude.
+- **`cuda`: hand-written kernels.** Designed and written by hand to build CUDA
+  expertise, then compared against `cutlass` and `triton` in this harness. Off
+  the critical path: it feeds RQ5 and never delays the week-5 gate.
+
+Shared plan:
+
+1. A PyTorch extension per backend, built with `nvcc -arch=sm_120a -O3
+   -lineinfo`, exposing the quantizer and GEMM launches with their knobs as
+   runtime or template parameters (one instantiation per config).
+2. `fp4cost/backends/cutlass.py` and `fp4cost/backends/cuda.py` implementing
+   the `Backend` interface: config space, launches, grid size, and
+   registers/spills/shared memory from `cudaFuncGetAttributes` (or
+   `cuobjdump --dump-resource-usage`).
+3. The same checks as Triton: bit-for-bit against `reference.py` for
+   round-to-nearest, every config checked before it is timed.
+4. **GEMM first** (family C, MXFP4 then NVFP4), following the plan's depth-first
+   order, then the quantizers (families A/B).
+
+**New research question (RQ5, draft):** does what we learn about one backend
+transfer to the others? For example, a cost model fit on Triton configs
+reaching near-oracle CUTLASS/CUDA configs with few measurements, and whether the
+same shapes are config-sensitive on every backend. The exact wording and
+success criterion (`RQ5_*` in `fp4cost/analysis.py`) must be fixed **before any
+CUTLASS or CUDA timing data**.
 
 ## Known caveats and open decisions
 
@@ -201,7 +275,7 @@ real data. Its numbers say nothing about the 5060 Ti.
   many quantizer shapes will sit there. If the noise table says so, switch to
   CUDA graphs or CUPTI for small shapes.
 - **Occupancy** in `features.py` is an analytic estimate; validate it in Nsight
-  (week 1, step 5). `MAX_CTAS_PER_SM` for sm_120 should be confirmed with
+  (weeks 1-2, step 7). `MAX_CTAS_PER_SM` for sm_120 should be confirmed with
   `deviceQuery`.
 - **The wave model** in `models.py` is a simplified per-config wave-linear
   model, not a reproduction of WaveTune. Read the paper's piecewise-bilinear
@@ -209,12 +283,20 @@ real data. Its numbers say nothing about the 5060 Ti.
 
 ## Not done yet (in plan order)
 
-- [ ] Column-wise (transposed) quantizer output for Wgrad, and the tensor-amax pass for NVFP4
 - [x] Backend interface and `backend` CSV column (Triton is the first backend)
-- [ ] `cutlass` backend: quantizers (families A/B), then block-scaled GEMM (family C)
-- [ ] `cuda` backend (hand-written): quantizers first, then GEMM
+- [x] Clock rule: throttle reasons + 5% clock drop, re-time once, flag
+- [ ] Clock locking and the quick sweep (week 1-2)
+- [ ] Build QuTLASS and CUTLASS for sm_120 (week 1-2)
+- [ ] Nsight check of the occupancy estimate (week 3-4)
+- [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
+- [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers
+- [ ] `cuda` backend (hand-written), off the critical path
 - [ ] RQ5 wording and success criterion, fixed before CUTLASS/CUDA timing data
-- [ ] Split-K and persistent scheduling knobs for the GEMM
+- [ ] tritonBLAS-style analytic baseline (k = 0) and a WaveTune-style piecewise bilinear model (week 6-9)
+- [ ] Decision latency metric and autotuning cost in GPU-seconds (week 6-9)
+- [ ] Column-wise (transposed) quantizer output for Wgrad, and the tensor-amax pass for NVFP4
+- [ ] Persistent scheduling knob for the GEMM
 - [ ] Fused quantize -> GEMM prologue (stretch)
 - [ ] Transfer pilot script: reuse a model fit on one GPU with k measurements on another
-- [ ] Plots for the write-up
+- [ ] End-to-end linear-layer check (week 12)
+- [ ] Figures for the write-up, exported from real data

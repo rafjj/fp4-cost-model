@@ -55,19 +55,22 @@ RQ4_MAX_FRACTION = 0.5
 
 # Clock rule (plan: "drop runs where clocks fall below a set threshold"), fixed before data.
 # A shape's timing block (all its configs, timed together) is invalid if, during its timed
-# samples and ignoring readings taken while the GPU reported idle:
+# samples (every NVML reading counts; NVML's "idle" flag is not a reliable power-state signal,
+# see decision D14):
 #   * NVML reported a throttle reason in THROTTLE_BAD_MASK, or
 #   * the lowest SM clock was more than CLOCK_DROP below the reference clock: the locked
 #     clock if the run had one (clock_locked_mhz > 0), else the median block clock over the run, or
 #   * the lowest SM clock was below CLOCK_FLOOR x the card's maximum SM clock (NVML). This catches
 #     a run that sits at idle clocks throughout, which the relative test cannot see (first quick
-#     sweep: ~247 MHz everywhere). The sweep also warms the GPU up before timing each shape.
+#     sweep: ~247 MHz everywhere), and a GPU stuck partway up its ramp. On the 5060 Ti: 65% of
+#     3090 = 2008 MHz, vs ~230 idle and 2512 hot under full load (close to nvbench's default,
+#     75% of the CUDA default clock = 1951 MHz, which relies on a deprecated attribute).
+#     The sweep also warms the GPU up before timing each shape.
 # Invalid shapes are re-timed once at the end of the sweep (attempt 2). A shape still invalid
 # is kept in the CSV, flagged, and left out of the gate and models; the gate is also printed
 # without the filter as a robustness check.
 CLOCK_DROP = 0.05
-CLOCK_FLOOR = 0.50
-NVML_IDLE = 0x1
+CLOCK_FLOOR = 0.65
 THROTTLE_BAD = {"sw_power_cap": 0x4, "hw_slowdown": 0x8, "sw_thermal": 0x20, "hw_thermal": 0x40,
                 "hw_power_brake": 0x80}
 THROTTLE_BAD_MASK = sum(THROTTLE_BAD.values())

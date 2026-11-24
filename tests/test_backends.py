@@ -149,7 +149,7 @@ class _FakeTelemetry:
     def sample(self):
         self.n += 1
         throttled = self.n <= self.bad
-        return {"sm_clock_mhz": 2000 if throttled else 2700, "mem_clock_mhz": 14000, "temp_c": 60,
+        return {"sm_clock_mhz": 2300 if throttled else 2700, "mem_clock_mhz": 14000, "temp_c": 60,
                 "power_w": 100.0, "throttle": 0x40 if throttled else 0}
 
 
@@ -259,4 +259,5 @@ def test_clock_floor_rejects_idle_clocks_even_when_the_whole_run_is_idle():
     bad, note = block_invalid(0, 247, 247, 3090)  # quick sweep: median and min both idle
     assert bad and "max 3090" in note
     assert not block_invalid(0, 2512, 2520, 3090)[0]  # hot, sustained load: normal
-    assert CLOCK_FLOOR * 3090 < 2400
+    assert CLOCK_FLOOR * 3090 < 2400  # well below the hot sustained clock
+    assert block_invalid(0, 1800, 1800, 3090)[0]  # stuck partway up the ramp

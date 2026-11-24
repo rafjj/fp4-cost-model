@@ -27,7 +27,7 @@ import pandas as pd
 import torch
 
 from .. import features
-from ..analysis import CLOCK_FLOOR, NVML_IDLE, clock_filter
+from ..analysis import CLOCK_FLOOR, clock_filter
 from ..backends import Backend
 from ..inputs import input_kind, input_seed, make_input
 from ..kernels.gemm import gemm_bytes_moved, gemm_flops
@@ -350,18 +350,18 @@ def _save_failure(out_csv, backend, family, recipe, shape, index, cfgs, detail, 
 
 
 def _clock_summary(readings: list[dict]) -> dict:
-    """SM clock over readings the GPU did not report as idle, and the OR of throttle reasons
-    (idle bit removed). clock_min/clock_med are -1 when no usable reading exists."""
+    """SM clock over every reading (min, median), the OR of throttle reasons, and the highest
+    P-state. clock_min/clock_med are -1 when no clock reading exists (no NVML)."""
     reasons = 0
     for t in readings:
         if t.get("throttle", -1) > 0:
             reasons |= int(t["throttle"])
     busy = [t["sm_clock_mhz"] for t in readings
-            if t.get("sm_clock_mhz", -1) > 0 and not (t.get("throttle", 0) > 0 and int(t["throttle"]) & NVML_IDLE)]
+            if t.get("sm_clock_mhz", -1) > 0]
     busy.sort()
     known = any(t.get("throttle", -1) >= 0 for t in readings)
     pstates = [t["pstate"] for t in readings if t.get("pstate", -1) >= 0]
-    return {"throttle": (reasons & ~NVML_IDLE) if known else -1,
+    return {"throttle": reasons if known else -1,
             "clock_min": busy[0] if busy else -1,
             "clock_med": busy[len(busy) // 2] if busy else -1,
             "n": len(busy), "pstate_max": max(pstates) if pstates else -1}

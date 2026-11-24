@@ -157,8 +157,9 @@ kernels for at least 1 s and until NVML reports P0-P2 (10 s cap). All configs
 of a shape are then timed together as one block. A block is invalid if, during
 its timed samples, NVML reported power-cap, thermal or hardware slowdown
 throttling, or the lowest SM clock fell more than 5% below the run's median
-clock, or below 50% of the card's maximum SM clock (which catches a run that is
-slow throughout). At the end of the sweep each invalid shape is re-timed once
+clock, or below 65% of the card's maximum SM clock (which catches a run that is
+slow throughout, or stuck partway up its ramp). Every NVML reading counts:
+NVML's "idle" flag doesn't track the GPU's power state. At the end of the sweep each invalid shape is re-timed once
 (`attempt` 2). A shape that is still invalid stays in the CSV, flagged, and is
 left out of the gate and the models. `analyze_spread.py` prints how many shapes
 were re-timed or excluded, and repeats the gate without the rule as a

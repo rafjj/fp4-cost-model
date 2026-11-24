@@ -41,7 +41,7 @@ exists, and every change is recorded here.
 | D11 | 2026-11-24 | HTML monitor for results; figures for the repo only from real data | done `ad6265d` |
 | D12 | 2026-11-24 | Clock rule: re-time once, then flag, shapes hit by throttling or a clock drop | done `635f105`, amended by D14 |
 | D13 | 2026-11-24 | Run every GPU with clocks unlocked | done |
-| D14 | 2026-11-24 | Warm the GPU up before timing; add an absolute clock floor (50% of max) | done, floor value to confirm |
+| D14 | 2026-11-24 | Warm the GPU up before timing; absolute clock floor at 65% of max; every reading counts | done |
 | D15 | 2026-11-24 | Fixed seeds; check correctness on 10 inputs per config; fuzz in pytest | done `6eaf5a1` |
 | D16 | 2026-11-24 | The NVFP4 mismatch was a reference bug: compute scales with true division | done `4c83aa8` |
 
@@ -369,12 +369,38 @@ nothing looks wrong.
   seen during timing (`block_pstate_max`).
 - Absolute floor: a block is also invalid if its lowest clock is below
   `CLOCK_FLOOR` x the card's maximum SM clock from NVML.
-- The floor's value: 80% was proposed first. The measurements changed it to
-  **50%**: NVML's "maximum" is 3090 MHz, well above what the card sustains, and
-  hot under full load the card runs at 2512 MHz, 81% of that maximum. An 80%
-  floor would flag normal operation; 50% (1545 MHz) sits far from both idle
-  (about 220 MHz) and normal (2500-2770 MHz). Slower drifts are the 5% relative
-  test's job.
+- The floor's value, **65% of NVML's maximum SM clock** (2008 MHz on the
+  5060 Ti):
+  - 80% was proposed first. NVML's "maximum" is 3090 MHz, well above what the
+    card sustains: hot under full load it runs at 2512 MHz, 81% of that
+    maximum. An 80% floor (2472 MHz) would flag normal operation after a few
+    more degrees.
+  - 50% (1545 MHz) was then proposed: far from idle (about 230 MHz) and from
+    normal (2500-2770 MHz). 65% was chosen instead: it also catches a GPU stuck
+    partway up its ramp (an intermediate state around 1.5-2 GHz) and still
+    leaves about 500 MHz of margin to the hot sustained clock. The cost: a card
+    that legitimately runs below about 2 GHz (say, a rented host with a much
+    lower power limit) gets all its shapes flagged. That shows up loudly
+    (everything re-timed and excluded, plus the power-limit warning), and is
+    then decided explicitly.
+  - No standard threshold exists in the literature. The closest precedent is
+    NVIDIA's nvbench, whose `--throttle-threshold` defaults to 75% of "the
+    device's default clock rate". On this card CUDA's default clock rate
+    (`cudaDevAttrClockRate`) is 2602 MHz, so nvbench's default would be
+    1951 MHz, close to our 2008 MHz. We don't use that attribute because newer
+    CUDA versions deprecate it; NVML's maximum clock is not deprecated.
+  - The two tests split the work: the floor asks "was the GPU in the right
+    power state?", the 5% test asks "did it hold its speed?" against the run's
+    own median, which adapts to each card.
+- Every NVML reading counts. The first version of the clock rule ignored
+  readings flagged "idle". That flag never appears on this card: the desktop
+  (GNOME, Xwayland) runs on the GPU, so from the driver's view it is never idle,
+  and dropping to P8 under light load is a power-state choice, not a "limiter",
+  so no throttle reason is reported either. NVML's documentation also says the
+  idle reason may be removed in later releases. On a headless rented GPU, the
+  flag could appear during timing and the rule would have ignored exactly the
+  readings showing the GPU running slow. Removed; the P-state (warm-up) and the
+  clock floor cover the real idle case.
 - Side observation: many medians were exact multiples of 1.024 us with zero
   spread, a sign of coarse timer resolution at idle clocks. To revisit once
   clocks are right (CUDA graphs for small shapes, per the README caveat).
@@ -382,7 +408,8 @@ nothing looks wrong.
 - Validated: the quick sweep re-run after 40 s of idle (P8) timed every shape
   in P1 at 2745-2760 MHz, with 1.0 s of warm-up each (the first run: 247 MHz).
 
-**Status.** Implemented, value 50% to be confirmed by the project owner.
+**Status.** Done. `f389eeb` (warm-up, floor, NVML limits), then the 65% value and
+the removal of the idle exclusion in the commit right after it.
 
 ---
 

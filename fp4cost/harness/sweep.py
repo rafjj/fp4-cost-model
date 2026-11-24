@@ -9,6 +9,9 @@ For each shape:
   4. append one CSV row per (shape, config) to the output file
 
 Rows are written as each shape finishes, so a crash or Ctrl-C loses at most one shape.
+
+Kernels come from a backend (fp4cost.backends); inputs, the reference and the correctness
+checks here are shared, so every backend is held to the same reference.
 """
 
 from __future__ import annotations
@@ -23,8 +26,9 @@ from dataclasses import dataclass
 import torch
 
 from .. import features
-from ..kernels.gemm import GemmConfig, gemm_bytes_moved, gemm_flops, gemm_grid_size, gemm_triton
-from ..kernels.quantize import QuantConfig, quant_bytes_moved, quant_grid_size, quantize_triton
+from ..backends import Backend
+from ..kernels.gemm import gemm_bytes_moved, gemm_flops
+from ..kernels.quantize import quant_bytes_moved
 from ..reference import Recipe, apply_hadamard, dequantize, nv_global_encode_scale, quantize, rotation_matrix
 from .device import DeviceInfo, Telemetry
 from .timing import L2Flusher, Summary, time_once
@@ -78,10 +82,10 @@ def check_gemm(c: torch.Tensor, ref_rows: torch.Tensor) -> tuple[bool, str]:
 
 
 # --------------------------------------------------------------------------- #
-# Per-family setup: returns (launch(config) -> callable, check(config) -> (ok, msg), meta)
+# Per-family setup: returns (run(config), check(config) -> (ok, msg), meta, grid_of(config))
 # --------------------------------------------------------------------------- #
 
-def _setup_quant(shape: dict, recipe: Recipe, dev: DeviceInfo):
+def _setup_quant(backend: Backend, family: str, shape: dict, recipe: Recipe, dev: DeviceInfo):
     m, k = shape["M"], shape["K"]
     x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
     x[: max(1, m // 64)] *= 20  # a few outlier rows, like real activations
@@ -93,21 +97,21 @@ def _setup_quant(shape: dict, recipe: Recipe, dev: DeviceInfo):
                         dtype=torch.float8_e4m3fn if recipe.fmt == "nvfp4" else torch.uint8)
     rot = rotation_matrix(recipe.hadamard, 0, DEVICE).contiguous() if recipe.hadamard else None
 
-    def run(cfg: QuantConfig):
-        return quantize_triton(x, recipe, cfg, global_scale=gs, out=(q_buf, s_buf), rot=rot)
+    def run(cfg):
+        return backend.quantize(x, recipe, cfg, global_scale=gs, out=(q_buf, s_buf), rot=rot)
 
-    def check(cfg: QuantConfig):
+    def check(cfg):
         q, _ = run(cfg)
         _sync()
         return check_quant(q, ref, x, recipe)
 
     bytes_ = quant_bytes_moved(m, k, recipe)
     meta = {"bytes": bytes_, "flops": 0, "regime": features.l2_regime(bytes_, dev.l2_bytes)}
-    grid = lambda cfg: quant_grid_size(m, k, cfg)  # noqa: E731
+    grid = lambda cfg: backend.grid_size(family, shape, cfg)  # noqa: E731
     return run, check, meta, grid
 
 
-def _setup_gemm(shape: dict, recipe: Recipe, dev: DeviceInfo, check_rows: int = 256):
+def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev: DeviceInfo, check_rows: int = 256):
     m, n, k = shape["M"], shape["N"], shape["K"]
     a = quantize(torch.randn(m, k, device=DEVICE), recipe)
     b = quantize(torch.randn(n, k, device=DEVICE), recipe)
@@ -116,17 +120,17 @@ def _setup_gemm(shape: dict, recipe: Recipe, dev: DeviceInfo, check_rows: int = 
     ref_rows = dequantize(a_sub).double() @ dequantize(b).double().T
     out = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
 
-    def run(cfg: GemmConfig):
-        return gemm_triton(a, b, cfg, out=out)
+    def run(cfg):
+        return backend.gemm(a, b, cfg, out=out)
 
-    def check(cfg: GemmConfig):
+    def check(cfg):
         c, _ = run(cfg)
         _sync()
         return check_gemm(c, ref_rows)
 
     bytes_ = gemm_bytes_moved(m, n, k, recipe.group)
     meta = {"bytes": bytes_, "flops": gemm_flops(m, n, k), "regime": features.l2_regime(bytes_, dev.l2_bytes)}
-    grid = lambda cfg: gemm_grid_size(m, n, cfg)  # noqa: E731
+    grid = lambda cfg: backend.grid_size(family, shape, cfg)  # noqa: E731
     return run, check, meta, grid
 
 
@@ -142,7 +146,12 @@ def sweep(
     dev: DeviceInfo,
     out_csv: str,
     opts: SweepOptions = SweepOptions(),
+    *,
+    backend: Backend,
 ):
+    if family not in backend.families:
+        raise ValueError(f"backend {backend.name!r} has no {family!r} kernels")
+    fields = csv_fields(backend, family)
     rng = random.Random(opts.seed)
     telemetry = Telemetry()
     flusher = L2Flusher(dev.l2_bytes) if opts.l2 == "cold" else None
@@ -154,7 +163,7 @@ def sweep(
     fh = open(out_csv, "a", newline="")
     writer = None
 
-    done = _done_shapes(out_csv, family, recipe.tag())
+    done = _done_shapes(out_csv, fields, backend.name, family, recipe.tag())
     shapes = [s for s in shapes if _shape_key(s) not in done]
     if done:
         print(f"resuming: {len(done)} shapes already in {out_csv}, {len(shapes)} to go")
@@ -163,7 +172,7 @@ def sweep(
         t0 = time.time()
         setup = _setup_quant if family in ("quant", "had_quant") else _setup_gemm
         try:
-            run, check, meta, grid_of = setup(shape, recipe, dev)
+            run, check, meta, grid_of = setup(backend, family, shape, recipe, dev)
         except torch.cuda.OutOfMemoryError:
             print(f"[{si+1}/{len(shapes)}] {shape}: OOM building inputs, skipped")
             _empty_cache()
@@ -206,35 +215,34 @@ def sweep(
 
         # ---- write rows
         for cfg in configs:
-            row = {"family": family, "recipe": recipe.tag(), **{f"shape_{k}": v for k, v in shape.items()},
+            row = {"backend": backend.name, "family": family, "recipe": recipe.tag(), **{f"shape_{k}": v for k, v in shape.items()},
                    "config": cfg.key(), **{f"cfg_{k}": v for k, v in cfg.as_dict().items()},
                    "status": status[cfg], "detail": detail[cfg], "l2_mode": opts.l2,
                    "bytes": meta["bytes"], "flops": meta["flops"], "regime": meta["regime"],
                    "gpu": dev.name, "capability": dev.capability, "sm_count": dev.sm_count}
             if status[cfg] == "ok":
                 s = Summary.of(samples[cfg])
-                ck = compiled[cfg]
-                n_regs = getattr(ck, "n_regs", -1)
-                shared = getattr(getattr(ck, "metadata", None), "shared", -1)
-                occ = features.ctas_per_sm(cfg.num_warps, n_regs, max(shared, 0), devd)
+                ki = backend.kernel_info(compiled[cfg], cfg)
+                occ = features.ctas_per_sm(ki.threads_per_cta // 32, ki.n_regs, max(ki.shared_bytes, 0), devd)
                 wf = features.wave_features(grid_of(cfg), occ, dev.sm_count)
                 tel = clocks[cfg]
                 row.update(median_us=s.median_us, p10_us=s.p10_us, p90_us=s.p90_us, iqr_us=s.iqr_us, n=s.n,
                            median_a_us=s.median_a_us, median_b_us=s.median_b_us,
-                           n_regs=n_regs, n_spills=getattr(ck, "n_spills", -1), shared_bytes=shared, **wf,
+                           n_regs=ki.n_regs, n_spills=ki.n_spills, shared_bytes=ki.shared_bytes,
+                           threads_per_cta=ki.threads_per_cta, **wf,
                            sm_clock_min=min(t["sm_clock_mhz"] for t in tel),
                            sm_clock_med=sorted(t["sm_clock_mhz"] for t in tel)[len(tel) // 2],
                            temp_max=max(t["temp_c"] for t in tel),
                            power_med=sorted(t["power_w"] for t in tel)[len(tel) // 2])
             if writer is None:
-                writer = csv.DictWriter(fh, fieldnames=_FIELDS[family], extrasaction="ignore")
+                writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
                 if write_header:
                     writer.writeheader()
             writer.writerow(row)
         fh.flush()
         n_ok = len(legal)
         best = min((Summary.of(samples[c]).median_us for c in legal), default=float("nan"))
-        print(f"[{si+1}/{len(shapes)}] {family} {recipe.tag()} {shape}: "
+        print(f"[{si+1}/{len(shapes)}] {backend.name} {family} {recipe.tag()} {shape}: "
               f"{n_ok}/{len(configs)} legal, best {best:.1f} us, {time.time()-t0:.0f}s")
         del run, check
         _empty_cache()
@@ -245,31 +253,31 @@ def _shape_key(shape: dict) -> tuple:
     return tuple(int(shape[k]) for k in ("M", "N", "K") if k in shape)
 
 
-def _done_shapes(out_csv: str, family: str, recipe_tag: str) -> set:
+def _done_shapes(out_csv: str, fields: list[str], backend: str, family: str, recipe_tag: str) -> set:
     if not os.path.exists(out_csv):
         return set()
     done = set()
     with open(out_csv) as f:
         reader = csv.DictReader(f)
-        if reader.fieldnames and reader.fieldnames != _FIELDS[family]:
+        if reader.fieldnames and reader.fieldnames != fields:
             raise SystemExit(f"{out_csv} was written with a different column set; appending would "
                              f"misalign columns. Write to a new file.")
         for r in reader:
-            if r["family"] == family and r["recipe"] == recipe_tag:
+            if r["backend"] == backend and r["family"] == family and r["recipe"] == recipe_tag:
                 done.add(tuple(int(r[f"shape_{k}"]) for k in ("M", "N", "K") if f"shape_{k}" in r))
     return done
 
 
-_COMMON = ["family", "recipe", "config", "status", "detail", "l2_mode", "bytes", "flops", "regime",
+_COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode", "bytes", "flops", "regime",
            "gpu", "capability", "sm_count", "median_us", "p10_us", "p90_us", "iqr_us", "n",
-           "median_a_us", "median_b_us", "n_regs", "n_spills", "shared_bytes", "G", "occ_ctas_per_sm", "slots", "waves", "tail_ctas",
+           "median_a_us", "median_b_us", "n_regs", "n_spills", "shared_bytes", "threads_per_cta",
+           "G", "occ_ctas_per_sm", "slots", "waves", "tail_ctas",
            "tail_util", "wave_eff", "sm_clock_min", "sm_clock_med", "temp_max", "power_med"]
-_QSHAPE = ["shape_M", "shape_K", "shape_source"]
-_GSHAPE = ["shape_M", "shape_N", "shape_K", "shape_source"]
-_QCFG = [f"cfg_{f}" for f in ("BLOCK_M", "BLOCK_K", "num_warps")]
-_GCFG = [f"cfg_{f}" for f in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "GROUP_M", "num_warps", "num_stages")]
-_FIELDS = {
-    "quant": _COMMON[:3] + _QSHAPE + _QCFG + _COMMON[3:],
-    "had_quant": _COMMON[:3] + _QSHAPE + _QCFG + _COMMON[3:],
-    "gemm": _COMMON[:3] + _GSHAPE + _GCFG + _COMMON[3:],
-}
+_SHAPE = {"quant": ["shape_M", "shape_K", "shape_source"], "had_quant": ["shape_M", "shape_K", "shape_source"],
+          "gemm": ["shape_M", "shape_N", "shape_K", "shape_source"]}
+
+
+def csv_fields(backend: Backend, family: str) -> list[str]:
+    """CSV columns for one (backend, family): the shape and config columns differ between them."""
+    cfg = [f"cfg_{k}" for k in backend.config_fields(family)]
+    return _COMMON[:4] + _SHAPE[family] + cfg + _COMMON[4:]

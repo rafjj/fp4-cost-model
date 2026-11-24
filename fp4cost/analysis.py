@@ -1,6 +1,6 @@
 """RQ1: spread analysis and the pre-registered gating rule.
 
-For each group (family, recipe, L2 regime):
+For each group (backend, family, recipe, L2 regime):
   * oracle(shape)   = fastest legal config for that shape
   * static default  = the single config, legal on every shape, that minimises
                       the geometric mean of time / oracle over all shapes
@@ -17,6 +17,10 @@ taking it from the same samples it is scored on inflates the spread. When the
 sweep recorded split-half medians (median_a_us / median_b_us, even and odd
 samples), the oracle and the static default are both *chosen* on half A and
 *scored* on half B. The unguarded number is kept as speedup_*_naive.
+
+Backends (Triton, CUDA) are analysed separately: the gate and RQ1-RQ3 apply per
+backend, and configs are never compared across backends. Data written before
+the backend column existed is Triton.
 
 The thresholds (gate and RQ2-RQ4 success criteria below) are fixed here, in
 code, before any data exists. Change them only before the week-5 run and
@@ -63,11 +67,15 @@ def shape_set(source) -> str:
 
 
 def _with_shape_set(df: pd.DataFrame) -> pd.DataFrame:
+    """Adds shape_set, and backend = 'triton' for rows written before the backend column existed."""
     df = df.copy()
     if "shape_source" in df.columns:
         df["shape_set"] = df["shape_source"].map(shape_set)
     else:
         df["shape_set"] = "unlabelled"
+    if "backend" not in df.columns:
+        df["backend"] = "triton"
+    df["backend"] = df["backend"].fillna("triton")
     return df
 
 
@@ -75,7 +83,7 @@ def _has_halves(g: pd.DataFrame) -> bool:
     return {"median_a_us", "median_b_us"} <= set(g.columns) and g[["median_a_us", "median_b_us"]].notna().all().all()
 
 
-def spread_table(df: pd.DataFrame, group_cols=("family", "recipe", "regime", "shape_set")) -> pd.DataFrame:
+def spread_table(df: pd.DataFrame, group_cols=("backend", "family", "recipe", "regime", "shape_set")) -> pd.DataFrame:
     """One row per group. gate_pass is set only for the Llama shape set (None elsewhere)."""
     ok = _with_shape_set(df[df["status"] == "ok"])
     rows = []
@@ -144,14 +152,15 @@ def _spread_one(g: pd.DataFrame) -> dict:
 
 def legality_table(df: pd.DataFrame) -> pd.DataFrame:
     """Status counts per family and recipe: the raw material for the sm_120 legality map."""
-    return (df.groupby(["family", "recipe", "status"]).size().unstack(fill_value=0).reset_index())
+    df = _with_shape_set(df)
+    return (df.groupby(["backend", "family", "recipe", "status"]).size().unstack(fill_value=0).reset_index())
 
 
 def noise_table(df: pd.DataFrame) -> pd.DataFrame:
     """Relative IQR per group: if this is comparable to the spread, the spread is not trustworthy."""
-    ok = df[df["status"] == "ok"].copy()
+    ok = _with_shape_set(df[df["status"] == "ok"])
     ok["rel_iqr"] = ok["iqr_us"] / ok["median_us"]
-    return ok.groupby(["family", "recipe", "regime"])["rel_iqr"].describe(percentiles=[0.5, 0.9]).reset_index()
+    return ok.groupby(["backend", "family", "recipe", "regime"])["rel_iqr"].describe(percentiles=[0.5, 0.9]).reset_index()
 
 
 # ---------------------------------------------------------------- success criteria
@@ -184,7 +193,7 @@ def rq3_detail(df: pd.DataFrame) -> pd.DataFrame:
     """
     ok = _with_shape_set(df[df["status"] == "ok"])
     rows = []
-    for (fam, regime, sset), g in ok.groupby(["family", "regime", "shape_set"]):
+    for (be, fam, regime, sset), g in ok.groupby(["backend", "family", "regime", "shape_set"]):
         guarded = _has_halves(g)
         sel_col, score_col = ("median_a_us", "median_b_us") if guarded else ("median_us", "median_us")
         sel = {r: _times(gr, sel_col) for r, gr in g.groupby("recipe")}
@@ -204,7 +213,7 @@ def rq3_detail(df: pd.DataFrame) -> pd.DataFrame:
                     fb_cfg = cand.idxmin() if len(cand) else None
                     fb_t = dst_score[fb_cfg] if fb_cfg is not None else math.nan
                     rows.append({
-                        "family": fam, "regime": regime, "shape_set": sset, "src": src, "dst": dst,
+                        "backend": be, "family": fam, "regime": regime, "shape_set": sset, "src": src, "dst": dst,
                         "shape": "x".join(str(v) for v in (s if isinstance(s, tuple) else (s,))),
                         "src_config": src_cfg, "dst_config": dst_cfg, "legal_under_dst": legal,
                         "src_cfg_us_src": score[src].at[s, src_cfg], "src_cfg_us_dst": t_src_cfg,
@@ -225,11 +234,12 @@ def rq3_table(df: pd.DataFrame, detail: pd.DataFrame | None = None) -> pd.DataFr
     if d.empty:
         return pd.DataFrame()
     rows = []
-    for key, g in d.groupby(["family", "regime", "shape_set", "src", "dst"]):
+    keys = ["backend", "family", "regime", "shape_set", "src", "dst"]
+    for key, g in d.groupby(keys):
         legal, illegal = g[g["legal_under_dst"]], g[~g["legal_under_dst"]]
         share = float((legal["slowdown"] > RQ3_SLOWDOWN).mean()) if len(legal) else math.nan
         fb = g["slowdown"].fillna(g["fallback_slowdown"]).fillna(math.inf)
-        rows.append({**dict(zip(["family", "regime", "shape_set", "src", "dst"], key)),
+        rows.append({**dict(zip(keys, key)),
                      "n_shapes": len(g), "n_legal": len(legal), "share_slower": round(share, 3),
                      "slowdown_median": round(float(legal["slowdown"].median()), 3),
                      "n_illegal": len(illegal), "share_illegal": round(len(illegal) / len(g), 3),

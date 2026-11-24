@@ -41,7 +41,7 @@ def main():
 
     spread = spread_table(df)
     print(f"\n== Spread vs best static config  (gate: median >= {GATE_MEDIAN} or p90 >= {GATE_P90}) ==")
-    cols = ["family", "recipe", "regime", "shape_set", "n_shapes", "n_configs", "static_config",
+    cols = ["backend", "family", "recipe", "regime", "shape_set", "n_shapes", "n_configs", "static_config",
             "speedup_median", "speedup_p90", "speedup_max", "speedup_median_naive", "speedup_p90_naive",
             "gate_pass", "note"]
     print(spread[cols].to_string(index=False))
@@ -61,13 +61,16 @@ def main():
     passed = gating[gating["gate_pass"].astype(bool)]
     print("\nVerdict:")
     if passed.empty:
-        print("  No family passes. Per the plan: write up the spread study + legality map, pivot to the vLLM PR.")
+        print("  No family passes on any backend. Per the plan: write up the spread study + legality map, "
+              "pivot to the vLLM PR.")
     else:
-        for fam in sorted(passed["family"].unique()):
-            groups = passed[passed["family"] == fam]
-            print(f"  {fam}: PASS in {len(groups)} group(s) -> continue to RQ2-RQ4")
-        for fam in sorted(set(gating["family"]) - set(passed["family"])):
-            print(f"  {fam}: FAIL -> report as a negative result")
+        keys = ["backend", "family"]
+        passed_keys = set(map(tuple, passed[keys].values))
+        for be, fam in sorted(passed_keys):
+            groups = passed[(passed["backend"] == be) & (passed["family"] == fam)]
+            print(f"  {be}/{fam}: PASS in {len(groups)} group(s) -> continue to RQ2-RQ4")
+        for be, fam in sorted(set(map(tuple, gating[keys].values)) - passed_keys):
+            print(f"  {be}/{fam}: FAIL -> report as a negative result")
 
     os.makedirs("results", exist_ok=True)
     with open("results/spread_summary.json", "w") as f:

@@ -1,0 +1,140 @@
+"""Backend interface, the sweep's backend column, and keeping backends apart in the analysis."""
+
+import os
+
+import pandas as pd
+import pytest
+import torch
+
+from fp4cost.backends import BACKENDS, get_backend
+from fp4cost.harness.sweep import csv_fields
+from fp4cost.reference import Recipe
+
+MX = Recipe("mxfp4", "rn", 0, "ocp")
+NV = Recipe("nvfp4", "rn", 0, "ocp")
+
+
+def test_registry():
+    assert "triton" in BACKENDS and get_backend("triton").name == "triton"
+    with pytest.raises(ValueError):
+        get_backend("nope")
+
+
+@pytest.mark.parametrize("family", ["quant", "had_quant", "gemm"])
+def test_triton_csv_fields(family):
+    b = get_backend("triton")
+    f = csv_fields(b, family)
+    assert f[0] == "backend" and len(f) == len(set(f))
+    assert all(f"cfg_{k}" in f for k in b.config_fields(family))
+    assert "threads_per_cta" in f
+
+
+@pytest.mark.parametrize("family,recipe", [("quant", MX), ("quant", NV), ("gemm", MX), ("gemm", NV)])
+def test_triton_config_space(family, recipe):
+    b = get_backend("triton")
+    cfgs = b.config_space(family, recipe)
+    keys = [c.key() for c in cfgs]
+    assert cfgs and len(keys) == len(set(keys))
+    assert set(cfgs[0].as_dict()) == set(b.config_fields(family))
+
+
+# ------------------------------------------------------------------ sweep on the GPU
+
+gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+@gpu
+@pytest.mark.parametrize("family,shape", [("quant", {"M": 128, "K": 256, "source": "llama8b_test"}),
+                                          ("gemm", {"M": 128, "N": 128, "K": 256, "source": "llama8b_test"})])
+def test_sweep_writes_backend_column_and_resumes(tmp_path, family, shape):
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    b, dev = get_backend("triton"), device_info()
+    small = [c for c in b.config_space(family, MX) if c.BLOCK_M <= 64][:2]
+    out = str(tmp_path / "t.csv")
+    opts = SweepOptions(reps=4, warmup=1)
+    sweep(family, MX, [shape], small, dev, out, opts, backend=b)
+    df = pd.read_csv(out)
+    assert list(df.columns) == csv_fields(b, family)
+    assert len(df) == 2 and (df["backend"] == "triton").all() and (df["status"] == "ok").all()
+    assert (df["threads_per_cta"] == 32 * df["cfg_num_warps"]).all()
+    assert df[["median_a_us", "median_b_us"]].notna().all().all()
+
+    sweep(family, MX, [shape], small, dev, out, opts, backend=b)  # resume: nothing left to do
+    assert len(pd.read_csv(out)) == 2
+
+
+@gpu
+def test_sweep_refuses_csv_from_another_column_set(tmp_path):
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    b = get_backend("triton")
+    out = tmp_path / "t.csv"
+    out.write_text("family,recipe,config\n")  # pre-backend layout
+    with pytest.raises(SystemExit):
+        sweep("quant", MX, [{"M": 128, "K": 256, "source": "x"}], b.config_space("quant", MX)[:1],
+              device_info(), str(out), SweepOptions(reps=2, warmup=1), backend=b)
+
+
+# ------------------------------------------------------------------ analysis keeps backends apart
+
+def _row(backend, m, cfg, t, recipe="mxfp4-rn"):
+    return {"backend": backend, "family": "gemm", "recipe": recipe, "regime": "dram", "shape_M": m,
+            "shape_N": 1024, "shape_K": 4096, "shape_source": "llama8b_qkv", "config": cfg, "status": "ok",
+            "median_us": t, "median_a_us": t, "median_b_us": t, "iqr_us": 0.1}
+
+
+def _two_backends():
+    # Same config names in both backends. Triton: "a" always best, no spread.
+    # CUDA: the best config alternates, so its static default is 2x off on half the shapes.
+    rows = []
+    for i, m in enumerate((128, 256, 512, 1024)):
+        rows += [_row("triton", m, "a", 10.0), _row("triton", m, "b", 11.0)]
+        ta, tb = (10.0, 30.0) if i % 2 else (30.0, 10.0)
+        rows += [_row("cuda", m, "a", ta), _row("cuda", m, "b", tb)]
+    return pd.DataFrame(rows)
+
+
+def test_spread_is_per_backend():
+    from fp4cost.analysis import legality_table, noise_table, spread_table
+    t = spread_table(_two_backends()).set_index("backend")
+    assert t.loc["triton", "speedup_max"] == 1.0 and not t.loc["triton", "gate_pass"]
+    assert t.loc["cuda", "speedup_max"] == 3.0 and t.loc["cuda", "gate_pass"]
+    assert set(legality_table(_two_backends())["backend"]) == {"triton", "cuda"}
+    assert set(noise_table(_two_backends())["backend"]) == {"triton", "cuda"}
+
+
+def test_rq3_never_matches_configs_across_backends():
+    from fp4cost.analysis import rq3_table
+    df = _two_backends()
+    nv = df.assign(recipe="nvfp4-rn")
+    nv.loc[nv["backend"] == "cuda", "config"] = nv.loc[nv["backend"] == "cuda", "config"].map({"a": "b", "b": "a"})
+    t = rq3_table(pd.concat([df, nv]))
+    assert set(t["backend"]) == {"triton", "cuda"} and (t["n_shapes"] == 4).all()
+    assert not t[t["backend"] == "triton"]["recipe_matters"].any()  # triton's best is the same for both
+    assert t[t["backend"] == "cuda"]["recipe_matters"].all()        # cuda's flips with the recipe
+
+
+def test_missing_backend_column_means_triton():
+    from fp4cost.analysis import spread_table
+    t = spread_table(_two_backends().query("backend == 'triton'").drop(columns="backend"))
+    assert list(t["backend"]) == ["triton"]
+
+
+def test_evaluate_refuses_mixed_backends():
+    from fp4cost.models import evaluate
+    from fp4cost.synthetic import synthetic_gemm_sweep
+    df = synthetic_gemm_sweep()
+    mixed = pd.concat([df.assign(backend="triton"), df.assign(backend="cuda")])
+    with pytest.raises(ValueError):
+        evaluate(mixed)
+    assert len(evaluate(df.assign(backend="triton"), budgets=(1,))) > 0
+
+
+def test_run_spread_has_backend_flag():
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = subprocess.run([sys.executable, os.path.join(root, "scripts", "run_spread.py"), "--help"],
+                         capture_output=True, text=True)
+    assert out.returncode == 0 and "--backend" in out.stdout

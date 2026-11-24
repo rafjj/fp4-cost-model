@@ -8,7 +8,8 @@
     python scripts/run_spread.py --family had_quant --recipes mxfp4-rn-h32 nvfp4-rn-h16
     python scripts/run_spread.py --family gemm      --recipes mxfp4-rn nvfp4-rn
 
-Results are appended to results/<family>_<gpu>.csv, and the run resumes where
+Kernels come from --backend (default triton).
+Results are appended to results/<backend>_<family>_<gpu>.csv, and the run resumes where
 it stopped if interrupted. Then: python scripts/analyze_spread.py results/*.csv
 """
 
@@ -20,10 +21,9 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from fp4cost.backends import BACKENDS, get_backend  # noqa: E402
 from fp4cost.harness.device import device_info  # noqa: E402
 from fp4cost.harness.sweep import SweepOptions, sweep  # noqa: E402
-from fp4cost.kernels.gemm import gemm_config_space  # noqa: E402
-from fp4cost.kernels.quantize import quant_config_space  # noqa: E402
 from fp4cost.reference import Recipe  # noqa: E402
 from fp4cost.shapes import gemm_shapes, quant_shapes  # noqa: E402
 
@@ -39,6 +39,7 @@ def parse_recipe(tag: str) -> Recipe:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--backend", choices=sorted(BACKENDS), default="triton")
     ap.add_argument("--family", choices=["quant", "had_quant", "gemm"], required=True)
     ap.add_argument("--recipes", nargs="+", default=None)
     ap.add_argument("--reps", type=int, default=30)
@@ -54,9 +55,10 @@ def main():
     if args.family == "had_quant":
         assert all(r.hadamard for r in recipes), "had_quant recipes need -h16 or -h32"
 
+    backend = get_backend(args.backend)
     dev = device_info()
     gpu = re.sub(r"[^a-z0-9]+", "_", dev.name.lower()).strip("_")
-    out = args.out or f"results/{args.family}_{gpu}{'_quick' if args.quick else ''}.csv"
+    out = args.out or f"results/{backend.name}_{args.family}_{gpu}{'_quick' if args.quick else ''}.csv"
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out.replace(".csv", "_device.json"), "w") as f:
         json.dump(dev.as_dict(), f, indent=2)
@@ -68,9 +70,9 @@ def main():
         opts.reps, opts.max_configs = 10, 20
 
     for r in recipes:
-        configs = gemm_config_space(r.group) if args.family == "gemm" else quant_config_space(r)
-        print(f"\n== {args.family} / {r.tag()}: {len(shapes)} shapes x {len(configs)} configs -> {out}")
-        sweep(args.family, r, shapes, configs, dev, out, opts)
+        configs = backend.config_space(args.family, r)
+        print(f"\n== {backend.name} / {args.family} / {r.tag()}: {len(shapes)} shapes x {len(configs)} configs -> {out}")
+        sweep(args.family, r, shapes, configs, dev, out, opts, backend=backend)
 
 
 if __name__ == "__main__":

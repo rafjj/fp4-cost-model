@@ -114,6 +114,8 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     """Leave-shapes-out evaluation. Returns one row per (method, k) with mean/median/p90 regret,
     the share of held-out shapes with regret <= `within` (share_within; the threshold is kept in
     the `within` column) and tau."""
+    if "backend" in df.columns and df["backend"].nunique() > 1:
+        raise ValueError(f"evaluate() is per backend; got {sorted(df['backend'].unique())}")
     df = df[df["status"] == "ok"].reset_index(drop=True)
     sc = _shape_cols(df)
     shape_id = df[sc].astype(str).agg("x".join, axis=1)

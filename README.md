@@ -2,7 +2,8 @@
 
 Measuring how much kernel configuration matters for FP4 block-scaled kernels on
 consumer Blackwell (sm_120), and whether a wave-aware cost model can pick
-near-optimal configs from a few measurements.
+near-optimal configs from a few measurements. The study covers two kernel
+backends: **Triton** (in place) and hand-written **CUDA** (planned, see below).
 
 This is the **week 0 starter**: correct reference quantizers, Triton kernels
 with their knobs exposed, a measurement harness, the week-5 spread test with
@@ -22,6 +23,7 @@ read, run and then rewritten as you go.
 ```
 fp4cost/
   reference.py        ground truth: MXFP4/NVFP4 quantize, RN + SR, Hadamard, reference GEMM
+  backends/           kernel backends: the interface (base.py) and Triton; CUDA to come
   kernels/quantize.py families A + B: BF16 -> FP4 producer, optional fused Hadamard (Triton)
   kernels/gemm.py     family C: block-scaled FP4 GEMM via tl.dot_scaled (Triton)
   harness/            device info, NVML telemetry, L2 flush, timing, the sweep loop
@@ -33,9 +35,9 @@ fp4cost/
 scripts/
   check_env.py        day 1: GPU, versions, clocks, small correctness check
   check_native_path.py  is dot_scaled native FP4 or a BF16 emulation? (PTX/SASS + speed)
-  run_spread.py       week 5: sweep shapes x configs, append to results/*.csv (resumable)
+  run_spread.py       week 5: sweep shapes x configs (--backend), append to results/*.csv (resumable)
   analyze_spread.py   apply the gate, print legality + noise + spread tables
-tests/                reference, kernels (GPU or interpreter), analysis + models
+tests/                reference, kernels (GPU or interpreter), backends + sweep, analysis + models
 ```
 
 **Recipe vs config.** Anything that changes the numbers is part of the
@@ -96,21 +98,51 @@ thresholds live in `fp4cost/analysis.py` (`GATE_MEDIAN = 1.15`,
 `RQ4_*`). Commit any change to them **before** the run.
 
 Only the Llama layer shapes decide the gate; wave-boundary and probe shapes are
-reported as a separate `stress` shape set.
-
-RQ3 reports a best config that is illegal under the other recipe as a separate
-outcome (`share_illegal`) and leaves it out of the verdict, but keeps the numbers: `results/rq3_detail.csv` has, per shape, the
-config's time under its own recipe, the other recipe's oracle, and the best
-legal fallback (`share_slower_fallback` in the summary table). The oracle is noise-guarded: each
+reported as a separate `stress` shape set. The oracle is noise-guarded: each
 config's samples are split into interleaved halves (`median_a_us`,
 `median_b_us`), the oracle and static default are chosen on half A and scored
 on half B, and the unguarded `speedup_*_naive` numbers are printed alongside.
+
+**Backends are analysed separately.** The gate and RQ1-RQ3 apply per backend,
+and configs are never compared across backends. `run_spread.py --backend`
+picks the backend (default `triton`) and writes
+`results/<backend>_<family>_<gpu>.csv`; every row carries a `backend` column.
+
+RQ3 reports a best config that is illegal under the other recipe as a separate
+outcome (`share_illegal`) and leaves it out of the verdict, but keeps the
+numbers: `results/rq3_detail.csv` has, per shape, the config's time under its
+own recipe, the other recipe's oracle, and the best legal fallback
+(`share_slower_fallback` in the summary table).
 
 Each CSV row is one (shape, config): status (`ok`, `wrong`, `compile_error`,
 `runtime_error`, `not_applicable`), median/p10/p90/IQR in microseconds, the
 compiled kernel's registers, spills and shared memory, wave features, and clock,
 temperature and power during its samples. The non-`ok` rows are the sm_120
 legality map.
+
+## CUDA backend (planned)
+
+CUDA kernels will be a second backend, alongside Triton, for the same families
+and recipes. They also serve to build CUDA expertise, so they are written by
+hand (CUTLASS/CuTe as a reference point where useful). Plan:
+
+1. A PyTorch extension built with `nvcc -arch=sm_120a -O3 -lineinfo`, exposing
+   the quantizer and GEMM launches with their knobs as runtime or template
+   parameters.
+2. `fp4cost/backends/cuda.py` implementing the `Backend` interface: config
+   space, launches, grid size, and registers/spills/shared memory from
+   `cudaFuncGetAttributes` (or `cuobjdump --dump-resource-usage`).
+3. The same checks as Triton: bit-for-bit against `reference.py` for
+   round-to-nearest, every config checked before it is timed.
+4. Start with the quantizer (families A/B: simplest, memory-bound), then the
+   block-scaled GEMM (family C).
+
+**New research question (RQ5, draft):** does what we learn about one backend
+transfer to the other? For example, a cost model fit on Triton configs reaching
+near-oracle CUDA configs with few CUDA measurements, and whether the same
+shapes are config-sensitive on both backends. The exact wording and success
+criterion (`RQ5_*` in `fp4cost/analysis.py`) must be fixed **before any CUDA
+timing data**.
 
 ## Weeks 6-9: models
 
@@ -156,7 +188,9 @@ real data. Its numbers say nothing about the 5060 Ti.
 ## Not done yet (in plan order)
 
 - [ ] Column-wise (transposed) quantizer output for Wgrad, and the tensor-amax pass for NVFP4
-- [ ] CUTLASS backend for family C (not needed for now: `check_native_path` says native)
+- [x] Backend interface and `backend` CSV column (Triton is the first backend)
+- [ ] CUDA backend: quantizers (families A/B), then block-scaled GEMM (family C)
+- [ ] RQ5 wording and success criterion, fixed before CUDA timing data
 - [ ] Split-K and persistent scheduling knobs for the GEMM
 - [ ] Fused quantize -> GEMM prologue (stretch)
 - [ ] Transfer pilot script: reuse a model fit on one GPU with k measurements on another

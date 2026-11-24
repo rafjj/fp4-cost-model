@@ -261,3 +261,40 @@ def test_clock_floor_rejects_idle_clocks_even_when_the_whole_run_is_idle():
     assert not block_invalid(0, 2512, 2520, 3090)[0]  # hot, sustained load: normal
     assert CLOCK_FLOOR * 3090 < 2400  # well below the hot sustained clock
     assert block_invalid(0, 1800, 1800, 3090)[0]  # stuck partway up the ramp
+
+
+# ------------------------------------------------------------------ CUPTI timing
+
+@gpu
+def test_cupti_attributes_kernels_to_each_sample():
+    from fp4cost.harness.timing import L2Flusher, time_samples
+    a = torch.randn(1 << 20, device="cuda")
+    one = lambda: a.mul_(1.0)                       # noqa: E731  one kernel
+    two = lambda: (a.mul_(1.0), a.add_(0.0))        # noqa: E731  two kernels
+    seen = []
+    out = time_samples([one, two, one, two], L2Flusher(32 << 20), after_each=seen.append)
+    assert seen == [0, 1, 2, 3]
+    assert [s.n_kernels for s in out] == [1, 2, 1, 2]  # the flush between samples is never counted
+    assert all(0 < s.kernel_us < s.event_us for s in out)
+    assert out[1].kernel_us > out[0].kernel_us
+    fallback = time_samples([one, one], None, use_cupti=False)
+    assert all(s.n_kernels == -1 and s.kernel_us != s.kernel_us and s.event_us > 0 for s in fallback)
+
+
+@gpu
+@pytest.mark.parametrize("timer", ["cupti", "events"])
+def test_sweep_records_timer_and_one_kernel_per_call(tmp_path, timer):
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    b = get_backend("triton")
+    cfgs = [c for c in b.config_space("gemm", NV) if c.BLOCK_M <= 64][:2]
+    out = str(tmp_path / "t.csv")
+    sweep("gemm", NV, [{"M": 128, "N": 128, "K": 256, "source": "llama8b_test"}], cfgs, device_info(), out,
+          SweepOptions(reps=4, warmup=1, warmup_min_s=0, check_seeds=1, timer=timer), backend=b)
+    df = pd.read_csv(out)
+    assert (df["timer"] == timer).all()
+    if timer == "cupti":
+        assert (df["kernels_per_call"] == 1).all()  # NVFP4 alpha precomputed: only the GEMM kernel
+        assert (df["median_us"] < df["median_event_us"]).all()
+    else:
+        assert (df["median_us"] == df["median_event_us"]).all()

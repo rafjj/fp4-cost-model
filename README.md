@@ -148,6 +148,12 @@ config's samples are split into interleaved halves (`median_a_us`,
 `median_b_us`), the oracle and static default are chosen on half A and scored
 on half B, and the unguarded `speedup_*_naive` numbers are printed alongside.
 
+**Timing.** Each sample is one call, L2 flushed before it in cold mode. Its time
+is the sum of the CUPTI kernel durations of the kernels it launched (`timer`
+column; CUDA events are recorded alongside as `median_event_us`). A timed call
+must launch only the kernels being measured: wrappers cache dummy tensors and
+the NVFP4 GEMM's `alpha` is precomputed per input.
+
 **Warm-up and clock rule** (fixed before data: `CLOCK_DROP`, `CLOCK_FLOOR`
 and `THROTTLE_BAD` in `fp4cost/analysis.py`). While a shape's configs compile,
 the GPU drops to its idle state (P8, about 220 MHz on the 5060 Ti) and needs
@@ -279,9 +285,12 @@ CUTLASS or CUDA timing data**.
 - **MXFP4 scale rule.** `ocp` (spec, clips the block tail) vs `ceil` (never
   clips). OCP plus stochastic rounding is biased downward at the top of each
   block (`tests/test_kernels.py` shows it), so the recipe matters for RQ3.
-- **Timing resolution.** Single-launch CUDA events are coarse below ~5 us, and
-  many quantizer shapes will sit there. If the noise table says so, switch to
-  CUDA graphs or CUPTI for small shapes.
+- **Timing (resolved, decision D17).** Kernels are timed with CUPTI: the GPU's
+  own start and end of each kernel, about 32 ns resolution, without launch
+  overhead. CUDA events, measured alongside (`median_event_us`), added about
+  3.5 us per call on small kernels and stepped in about 1 us, which compressed
+  config ratios toward 1. `--timer events` remains as a fallback; each row
+  records the timer used and the kernels per call.
 - **Occupancy** in `features.py` is an analytic estimate; validate it in Nsight
   (weeks 1-2, step 7). `MAX_CTAS_PER_SM` for sm_120 should be confirmed with
   `deviceQuery`.

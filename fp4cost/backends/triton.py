@@ -20,8 +20,8 @@ class TritonBackend(Backend):
     def quantize(self, x, recipe, cfg, *, global_scale, out, rot):
         return quantize_triton(x, recipe, cfg, global_scale=global_scale, out=out, rot=rot)
 
-    def gemm(self, a, b, cfg, *, out):
-        return gemm_triton(a, b, cfg, out=out)
+    def gemm(self, a, b, cfg, *, out, alpha=None):
+        return gemm_triton(a, b, cfg, out=out, alpha=alpha)
 
     def grid_size(self, family, shape, cfg):
         if family == "gemm":

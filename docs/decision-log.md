@@ -44,6 +44,7 @@ exists, and every change is recorded here.
 | D14 | 2026-11-24 | Warm the GPU up before timing; absolute clock floor at 65% of max; every reading counts | done |
 | D15 | 2026-11-24 | Fixed seeds; check correctness on 10 inputs per config; fuzz in pytest | done `6eaf5a1` |
 | D16 | 2026-11-24 | The NVFP4 mismatch was a reference bug: compute scales with true division | done `4c83aa8` |
+| D17 | 2026-11-24 | Time kernels with CUPTI kernel durations instead of CUDA events | done |
 
 ---
 
@@ -485,6 +486,50 @@ differently on CPU and GPU, so the CPU tests could never catch it.
 
 ---
 
+### D17. Time kernels with CUPTI
+
+**In short.** The harness now asks the GPU how long each kernel actually ran,
+instead of timing the gap between two markers placed around the call. The old
+way added a few microseconds of overhead to every measurement and rounded to
+about a microsecond, which hid differences between configs.
+
+**Why.** The spread between configs is what the gate measures. For small
+kernels, CUDA events measured mostly overhead: 10.24 us for a quantizer kernel
+that CUPTI times at 4.78 us. That overhead is about the same for every config,
+so it squeezes every ratio toward 1 and biases the gate toward "fail". In the
+second quick sweep 78% of the medians sat exactly on a 1.024 us grid.
+
+**Details.**
+- CUPTI is NVIDIA's profiling interface; it records each kernel's start and
+  end on the GPU (about 32 ns resolution). We use it through `torch.profiler`.
+- Each sample runs inside a named profiler range. PyTorch links ranges only to
+  kernels launched through its own operators, and Triton's launcher (like C++
+  extensions, so CUTLASS and hand-written CUDA too) bypasses that. So kernels
+  are assigned by time: a kernel belongs to the sample whose window on the GPU
+  timeline contains its start. A sample's time is the sum of its kernels'
+  durations: execution only, no launch overhead. That works for any backend,
+  including ones that launch several kernels per call.
+- What we measure changed: kernel execution only. Launch costs are real, but
+  they are about the same for every config, so they don't belong in a config
+  study; the week-12 end-to-end check covers them.
+- Found along the way: the wrappers launched extra kernels inside every timed
+  call. The MXFP4 quantizer created a dummy `torch.ones(1)`, and the NVFP4
+  GEMM recomputed `alpha = 1 / (gs_a * gs_b)`. The second one would have biased
+  the MXFP4-vs-NVFP4 comparison (RQ3). Both removed: a cached dummy tensor, and
+  `alpha` precomputed once per input by the harness. Each row records
+  `kernels_per_call`, which must be 1 for Triton.
+- CUDA events are still recorded for every sample (`median_event_us`), and
+  `--timer events` is a fallback. The `timer` column says which one produced
+  `median_us`.
+- Validation (one shape each, 12 configs): exactly one kernel per call; CUPTI
+  4.66-5.47 us for the six fastest quantizer configs, which events all timed at
+  exactly 8.192 us; best-to-worst spread 2.76x with CUPTI vs 2.00x with events
+  (quantizer), 2.64x vs 2.43x (NVFP4 GEMM); no medians on the 1 us grid.
+
+**Status.** Done.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -516,7 +561,11 @@ differently on CPU and GPU, so the CPU tests could never catch it.
   fuzzing with adversarial inputs (D15).
 - Measured idle, ramp-up and sustained clocks; added the warm-up and the
   absolute floor (D14); made unlocked clocks the protocol (D13). Re-ran the
-  quick sweep: clocks correct. It showed the timer problem (open question).
+  quick sweep: clocks correct. It showed the timer problem.
+- Settled the clock floor at 65% of max and removed the idle-reading
+  exclusion (D14).
+- Switched timing to CUPTI kernel durations and removed the extra kernels the
+  wrappers launched inside timed calls (D17).
 
 ---
 
@@ -526,10 +575,3 @@ differently on CPU and GPU, so the CPU tests could never catch it.
   CUDA timing data.
 - **Is the split-half noise guard enough?** Revisit after the first noise table
   with correct clocks; the alternative is re-measuring the top five configs.
-- **Timer resolution for small kernels.** Confirmed by the second quick
-  sweep: 78% of medians sit on a 1.024 us grid. CUDA events time one small
-  quantizer kernel at 10.24 us; CUPTI, which reads the kernel's own start and
-  end on the GPU, at 4.78 us with ~32 ns resolution. Events include a roughly
-  constant launch overhead that compresses ratios toward 1, which would bias
-  the gate toward "fail" for small kernels. Proposed: time with CUPTI kernel
-  durations. Awaiting decision.

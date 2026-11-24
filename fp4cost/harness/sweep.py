@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import os
+import statistics
 import random
 import time
 import traceback
@@ -34,7 +35,7 @@ from ..kernels.gemm import gemm_bytes_moved, gemm_flops
 from ..kernels.quantize import quant_bytes_moved
 from ..reference import Recipe, apply_hadamard, dequantize, nv_global_encode_scale, quantize, rotation_matrix
 from .device import DeviceInfo, Telemetry
-from .timing import L2Flusher, Summary, time_once
+from .timing import L2Flusher, Summary, time_samples
 
 DEVICE = "cuda"  # overridden only by the CPU smoke test
 
@@ -60,6 +61,7 @@ class SweepOptions:
     check_seeds: int = 10       # inputs each config is checked on (index 0 is also the timing input)
     warmup_min_s: float = 1.0   # keep the GPU busy at least this long before timing a shape...
     warmup_max_s: float = 10.0  # ...and until it leaves its low-power state, or this cap
+    timer: str = "cupti"        # "cupti" (kernel durations, D17) or "events" (CUDA events)
     max_configs: int | None = None  # random subset of the config space, for quick runs
 
 
@@ -130,9 +132,11 @@ def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev:
     a_sub = type(a)(a.packed[:rows], a.scales[:rows], a.recipe, a.global_scale)
     ref_rows = dequantize(a_sub).double() @ dequantize(b).double().T
     out = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
+    alpha = ((1.0 / (a.global_scale.float() * b.global_scale.float())).reshape(1)
+             if recipe.fmt == "nvfp4" else None)
 
     def run(cfg):
-        return backend.gemm(a, b, cfg, out=out)
+        return backend.gemm(a, b, cfg, out=out, alpha=alpha)
 
     def check(cfg):
         c, _ = run(cfg)
@@ -254,14 +258,27 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
     warm = _warm_up(run, legal, flusher, telemetry, opts, dev.max_sm_clock_mhz) if legal else {"s": 0.0, "ok": True}
     schedule = [cfg for cfg in legal for _ in range(opts.reps)]
     rng.shuffle(schedule)
-    samples = {c: [] for c in legal}
     readings = {c: [] for c in legal}
-    tel = telemetry.sample()
-    for i, cfg in enumerate(schedule):
-        samples[cfg].append(time_once(lambda: run(cfg), flusher))
+    tel = [telemetry.sample()]
+
+    def after_each(i):
         if i % opts.nvml_every == 0:
-            tel = telemetry.sample()
-        readings[cfg].append(tel)
+            tel[0] = telemetry.sample()
+        readings[schedule[i]].append(tel[0])
+
+    timed = time_samples([(lambda c=cfg: run(c)) for cfg in schedule], flusher, after_each,
+                         use_cupti=(opts.timer == "cupti"))
+    samples = {c: [] for c in legal}
+    ev_samples = {c: [] for c in legal}
+    n_kern = {c: set() for c in legal}
+    cupti_ok = all(t.n_kernels > 0 for t in timed)
+    for cfg, t in zip(schedule, timed):
+        samples[cfg].append(t.kernel_us if cupti_ok else t.event_us)
+        ev_samples[cfg].append(t.event_us)
+        n_kern[cfg].add(t.n_kernels)
+    timer_used = "cupti" if cupti_ok else "events"
+    if opts.timer == "cupti" and not cupti_ok:
+        print(f"[{label}] {shape}: CUPTI timing unavailable for this block, fell back to CUDA events")
 
     block = _clock_summary([t for c in legal for t in readings[c]])
 
@@ -277,7 +294,7 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                "gpu": dev.name, "capability": dev.capability, "sm_count": dev.sm_count,
                "attempt": attempt, "clock_locked_mhz": opts.clock_locked_mhz, "check_seeds": n_seeds,
                "sm_clock_max_mhz": dev.max_sm_clock_mhz, "power_limit_w": dev.power_limit_w,
-               "warmup_s": round(warm["s"], 2), "block_pstate_max": block["pstate_max"],
+               "warmup_s": round(warm["s"], 2), "block_pstate_max": block["pstate_max"], "timer": timer_used,
                "block_throttle": block["throttle"], "block_clock_min": block["clock_min"],
                "block_clock_med": block["clock_med"], "block_clock_readings": block["n"]}
         if status[cfg] == "ok":
@@ -289,6 +306,8 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
             tl = readings[cfg]
             row.update(median_us=s.median_us, p10_us=s.p10_us, p90_us=s.p90_us, iqr_us=s.iqr_us, n=s.n,
                        median_a_us=s.median_a_us, median_b_us=s.median_b_us,
+                       median_event_us=statistics.median(ev_samples[cfg]),
+                       kernels_per_call=max(n_kern[cfg]) if len(n_kern[cfg]) == 1 else -1,
                        n_regs=ki.n_regs, n_spills=ki.n_spills, shared_bytes=ki.shared_bytes,
                        threads_per_cta=ki.threads_per_cta, **wf,
                        sm_clock_min=mine["clock_min"], sm_clock_med=mine["clock_med"],
@@ -409,7 +428,7 @@ def _done_shapes(out_csv: str, fields: list[str], backend: str, family: str, rec
 
 _COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode", "bytes", "flops", "regime",
            "gpu", "capability", "sm_count", "median_us", "p10_us", "p90_us", "iqr_us", "n",
-           "median_a_us", "median_b_us", "n_regs", "n_spills", "shared_bytes", "threads_per_cta",
+           "median_a_us", "median_b_us", "timer", "median_event_us", "kernels_per_call", "n_regs", "n_spills", "shared_bytes", "threads_per_cta",
            "G", "occ_ctas_per_sm", "slots", "waves", "tail_ctas",
            "tail_util", "wave_eff", "sm_clock_min", "sm_clock_med", "throttle_reasons", "temp_max", "power_med",
            "attempt", "clock_locked_mhz", "check_seeds", "sm_clock_max_mhz", "power_limit_w", "warmup_s",

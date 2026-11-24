@@ -159,6 +159,18 @@ def _quantize_kernel(
              mask=(rm[:, None] < M) & (rks[None, :] < K // GROUP))
 
 
+_ONES: dict = {}
+
+
+def _ones(device) -> torch.Tensor:
+    """A cached [1] FP32 tensor of 1.0 (the MXFP4 path's unused scale pointer). Allocating it per
+    call would launch a fill kernel inside every timed call."""
+    key = str(device)
+    if key not in _ONES:
+        _ONES[key] = torch.ones(1, device=device)
+    return _ONES[key]
+
+
 def quantize_triton(
     x: torch.Tensor,
     recipe: Recipe,
@@ -194,7 +206,7 @@ def quantize_triton(
     if recipe.fmt == "nvfp4" and global_scale is None:
         src = apply_hadamard(x, recipe.hadamard, hadamard_seed) if recipe.hadamard else x
         global_scale = nv_global_encode_scale(src)
-    gs = global_scale if global_scale is not None else torch.ones(1, device=x.device)
+    gs = global_scale if global_scale is not None else _ones(x.device)
     gs = gs.to(device=x.device, dtype=torch.float32)
 
     if recipe.hadamard and rot is None:

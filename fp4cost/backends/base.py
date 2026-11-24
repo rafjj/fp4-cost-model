@@ -4,7 +4,8 @@ A config is any object with key() -> str (unique within backend and family) and
 as_dict() -> dict of its knobs (written to the CSV as cfg_<knob>). Configs from different
 backends are never compared by key: the CSV's backend column keeps them apart.
 
-launch functions return (result, compiled). compiled is whatever the backend needs for
+launch functions return (result, compiled). A timed call should launch only the kernel(s) being
+measured: anything else (allocations, small torch ops) is timed with it. compiled is whatever the backend needs for
 kernel_info(): Triton's compiled kernel, or for CUDA the function attributes.
 """
 
@@ -41,8 +42,10 @@ class Backend(ABC):
         """BF16 -> FP4 (+ optional fused Hadamard) into out=(packed, scales). Returns (QTensor, compiled)."""
 
     @abstractmethod
-    def gemm(self, a, b, cfg, *, out):
-        """Block-scaled FP4 GEMM a @ b.T into out (BF16). Returns (out, compiled)."""
+    def gemm(self, a, b, cfg, *, out, alpha=None):
+        """Block-scaled FP4 GEMM a @ b.T into out (BF16). Returns (out, compiled).
+        alpha: precomputed 1 / (global_scale_a * global_scale_b) for NVFP4, so the timed call
+        launches only the GEMM's own kernels."""
 
     @abstractmethod
     def grid_size(self, family: str, shape: dict, cfg) -> int:

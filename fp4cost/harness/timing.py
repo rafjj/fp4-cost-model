@@ -6,13 +6,19 @@ Protocol (from the plan):
   * the caller randomizes the order of (config, repetition) samples
   * report median and spread, never the mean or the minimum alone
 
-Event timing has a resolution of roughly 0.5-1 us. For kernels that run in
-under ~5 us, treat results as coarse, or move to CUDA graphs / CUPTI later.
+Two timers:
+  * CUPTI (the default, decision D17): the GPU's own start/end of each kernel, ~32 ns
+    resolution. A sample's time is the sum of the durations of the kernels launched inside its
+    profiler range: kernel execution only, without launch overhead.
+  * CUDA events (the fallback, and recorded alongside): measured on the 5060 Ti at 10.24 us for
+    a kernel CUPTI times at 4.8 us. Events include launch overhead that is about the same for
+    every config, which compresses ratios toward 1, and step in ~1 us.
 """
 
 from __future__ import annotations
 
 import statistics
+from bisect import bisect_right
 from dataclasses import dataclass
 
 import torch
@@ -58,3 +64,90 @@ def time_once(fn, flush: L2Flusher | None) -> float:
     end.record()
     end.synchronize()
     return start.elapsed_time(end) * 1000.0
+
+
+_RANGE = "fp4s_"
+
+
+@dataclass
+class Sample:
+    kernel_us: float   # CUPTI: summed device time of the kernels in this sample (nan if unavailable)
+    event_us: float    # CUDA events around the same call
+    n_kernels: int     # kernels attributed to the sample (-1 if CUPTI unavailable)
+
+
+def time_samples(calls, flush: L2Flusher | None, after_each=None, use_cupti: bool = True) -> list[Sample]:
+    """Run ``calls`` in order (one sample each, L2 flushed before each in cold mode) and time
+    each with CUPTI and CUDA events. ``after_each(i)`` runs after sample i has finished (the
+    sweep reads NVML there). Falls back to events only if the profiler can't be used."""
+    events = []
+    prof = None
+    if use_cupti:
+        try:
+            from torch.profiler import ProfilerActivity, profile, record_function
+            prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])
+            prof.__enter__()
+        except Exception:
+            prof = None
+    try:
+        for i, fn in enumerate(calls):
+            if flush is not None:
+                flush()
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            if prof is not None:
+                with record_function(f"{_RANGE}{i}"):
+                    fn()
+            else:
+                fn()
+            end.record()
+            end.synchronize()
+            events.append(start.elapsed_time(end) * 1000.0)
+            if after_each is not None:
+                after_each(i)
+    finally:
+        if prof is not None:
+            prof.__exit__(None, None, None)
+    kern = _attribute_kernels(prof, len(calls)) if prof is not None else None
+    if kern is None:
+        return [Sample(float("nan"), e, -1) for e in events]
+    return [Sample(k[0] if k[1] > 0 else float("nan"), e, k[1]) for k, e in zip(kern, events)]
+
+
+def _attribute_kernels(prof, n: int):
+    """Per sample (sum of kernel us, kernel count), from the GPU-side copies of the sample ranges.
+
+    PyTorch links ranges only to kernels launched through its own operators (Triton's launcher
+    and C++ extensions bypass that), so kernels are assigned by time instead: a kernel belongs
+    to sample i if it starts inside sample i's window on the GPU timeline.
+    """
+    try:
+        from torch.autograd import DeviceType
+        evs = prof.events()
+    except Exception:
+        return None
+    windows = {}
+    kernels = []
+    for fe in evs:
+        if fe.device_type != DeviceType.CUDA:
+            continue
+        if fe.name.startswith(_RANGE):
+            idx = int(fe.name[len(_RANGE):])
+            windows[idx] = (fe.time_range.start, fe.time_range.end)
+        else:
+            kernels.append((fe.time_range.start, fe.time_range.elapsed_us()))
+    if len(windows) < n:
+        return None
+    order = sorted(range(n), key=lambda i: windows[i][0])
+    starts = [windows[i][0] for i in order]
+    out = [[0.0, 0] for _ in range(n)]
+    for t0, dur in kernels:
+        j = bisect_right(starts, t0) - 1
+        if j < 0:
+            continue
+        i = order[j]
+        if t0 <= windows[i][1]:
+            out[i][0] += dur
+            out[i][1] += 1
+    return [tuple(o) for o in out]

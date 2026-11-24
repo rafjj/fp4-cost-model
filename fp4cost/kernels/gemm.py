@@ -135,7 +135,11 @@ def _block_scaled_gemm_kernel(
 
 
 def gemm_triton(a: QTensor, b: QTensor, config: GemmConfig = DEFAULT_GEMM_CONFIG, *, out=None, alpha=None):
-    """C = A @ B^T in BF16. Returns (C, compiled_kernel)."""
+    """C = A @ B^T in BF16. Returns (C, compiled_kernel).
+
+    For NVFP4, pass ``alpha`` = 1 / (global_scale_a * global_scale_b) when timing: computing it
+    here launches small kernels inside every call (the harness precomputes it once per input).
+    """
     assert a.recipe.fmt == b.recipe.fmt, "mixed formats are out of scope"
     m, k = a.shape
     n, kb = b.shape

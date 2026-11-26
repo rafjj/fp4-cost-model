@@ -203,16 +203,22 @@ def _times(g: pd.DataFrame, col: str) -> pd.DataFrame:
     return g.pivot_table(index=_shape_cols(g), columns="config", values=col, aggfunc="min")
 
 
+def static_ranking(ratio: pd.DataFrame) -> list[str]:
+    """Configs ordered as static-default candidates: most shapes legal first, then lowest geo-mean
+    time/oracle over the shapes where they are legal. ratio: shapes x configs, NaN where not ok.
+    The first entry is the static default; the rest are its fallbacks, in order."""
+    cover = ratio.notna().sum(axis=0)
+    geo = ratio.apply(lambda c: math.exp(c.dropna().map(math.log).mean()) if c.notna().any() else math.inf)
+    keys = pd.DataFrame({"neg_cover": -cover, "geo": geo})
+    return list(keys.sort_values(["neg_cover", "geo"], kind="stable").index)
+
+
 def _static_default(ratio: pd.DataFrame) -> tuple[str, str]:
     """Config legal on every shape with the lowest geo-mean time/oracle (or the most widely legal ones)."""
-    universal = ratio.columns[ratio.notna().all(axis=0)]
-    note = ""
-    if len(universal) == 0:
-        cover = ratio.notna().sum(axis=0)
-        universal = cover[cover == cover.max()].index
-        note = f"no universally legal config; static default covers {int(cover.max())}/{len(ratio)} shapes"
-    geo = ratio[universal].apply(lambda c: math.exp(c.dropna().map(math.log).mean()))
-    return geo.idxmin(), note
+    best = static_ranking(ratio)[0]
+    cover = int(ratio[best].notna().sum())
+    note = "" if cover == len(ratio) else f"no universally legal config; static default covers {cover}/{len(ratio)} shapes"
+    return best, note
 
 
 def _spread_one(g: pd.DataFrame) -> dict:

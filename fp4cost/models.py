@@ -16,6 +16,7 @@ not involve picking a winner.
 
 Methods (the plan's trimmed baseline set):
   static      best fixed config from the training shapes, 0 measurements
+  static_fb   the same, falling back down the training ranking when it is not ok on a shape
   random      k random legal configs
   gbdt        gradient-boosted trees on shape + knob features
   gbdt_phys   the same, plus wave/byte/roofline features   <- the RQ2 ablation
@@ -37,7 +38,7 @@ from scipy.stats import kendalltau
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold
 
-from fp4cost.analysis import RQ2_REGRET, apply_clock_rule
+from fp4cost.analysis import RQ2_REGRET, apply_clock_rule, static_ranking
 from fp4cost.features import device_peaks
 
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
@@ -152,13 +153,11 @@ class WaveModel:
         return np.log(np.clip((x * coefs).sum(1), 1e-3, None))
 
 
-def best_static(train: pd.DataFrame) -> str:
-    sc = _shape_cols(train)
-    t = train.pivot_table(index=sc, columns="config", values="median_us", aggfunc="min")
-    ratio = t.div(t.min(axis=1), axis=0)
-    full = ratio.columns[ratio.notna().all()]
-    cand = ratio[full] if len(full) else ratio
-    return np.log(cand).mean().idxmin()
+def static_order(train: pd.DataFrame) -> list[str]:
+    """Static-default candidates from the training shapes, with the same rule as the gate
+    (analysis.static_ranking): most widely legal first, then lowest geo-mean time/oracle."""
+    t = train.pivot_table(index=_shape_cols(train), columns="config", values="median_us", aggfunc="min")
+    return static_ranking(t.div(t.min(axis=1), axis=0))
 
 
 def _halves(df: pd.DataFrame) -> bool:
@@ -180,7 +179,13 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
              within: float = RQ2_REGRET) -> pd.DataFrame:
     """Leave-shapes-out evaluation. Returns one row per (method, k) with mean/median/p90 regret,
     the share of held-out shapes with regret <= `within` (share_within; the threshold is kept in
-    the `within` column) and tau. noise_guarded says whether split-half medians were used."""
+    the `within` column) and tau. noise_guarded says whether split-half medians were used.
+
+    A method has no pick on a shape when none of its configs is ok there; only `static` can hit
+    this, since the learned methods and random choose among the shape's ok rows. As in RQ3 (D7)
+    that is a separate outcome: n_illegal / share_illegal count it, the regret columns cover the
+    shapes with a pick, and share_within counts it as a miss (over all n_shapes). static_fb is
+    static with the fallback down the training ranking."""
     if "backend" in df.columns and df["backend"].nunique() > 1:
         raise ValueError(f"evaluate() is per backend; got {sorted(df['backend'].unique())}")
     df = apply_clock_rule(df)
@@ -194,7 +199,8 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
 
     for train_idx, test_idx in GroupKFold(n_splits=folds).split(df, groups=shape_id):
         train, test = df.iloc[train_idx], df.iloc[test_idx].copy()
-        static = best_static(train)
+        order = static_order(train)
+        static = order[0]
         models = {"gbdt": GBDT(False, seed).fit(train), "gbdt_phys": GBDT(True, seed).fit(train),
                   "gbdt_eff": GBDT(True, seed, target="eff").fit(train),
                   "wave": WaveModel().fit(train)}
@@ -203,10 +209,16 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
         for sid, g in test.groupby(shape_id.iloc[test_idx].values):
             times = g["median_us"].to_numpy()
             t_sel, t_score = g[sel_col].to_numpy(), g[score_col].to_numpy()
-            st_idx = np.flatnonzero(g["config"].to_numpy() == static)[:1]
+            cfgs = g["config"].to_numpy()
+            st_idx = np.flatnonzero(cfgs == static)[:1]
+            ok_here = set(cfgs)
+            fb = next((c for c in order if c in ok_here), None)
+            fb_idx = np.flatnonzero(cfgs == fb)[:1]
             for k in budgets:
                 records.append({"method": "static", "k": k, "shape": sid,
                                 "regret": picked_regret(t_sel, t_score, st_idx), "tau": np.nan})
+                records.append({"method": "static_fb", "k": k, "shape": sid,
+                                "regret": picked_regret(t_sel, t_score, fb_idx), "tau": np.nan})
                 pick = rng.choice(len(times), size=min(k, len(times)), replace=False)
                 records.append({"method": "random", "k": k, "shape": sid,
                                 "regret": picked_regret(t_sel, t_score, pick), "tau": np.nan})
@@ -219,12 +231,15 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
 
     r = pd.DataFrame(records)
     out = r.groupby(["method", "k"]).agg(
+        n_shapes=("regret", "size"),
+        n_illegal=("regret", lambda s: int(s.isna().sum())),
         regret_mean=("regret", "mean"),
         regret_median=("regret", "median"),
         regret_p90=("regret", lambda s: s.quantile(0.9)),
         share_within=("regret", lambda s: (s <= within).mean()),
         tau_mean=("tau", "mean"),
     ).reset_index()
+    out.insert(out.columns.get_loc("regret_mean"), "share_illegal", out["n_illegal"] / out["n_shapes"])
     out.insert(out.columns.get_loc("share_within"), "within", within)
     out["noise_guarded"] = guarded
     return out

@@ -289,3 +289,31 @@ def test_evaluate_guard_flag_and_equivalence():
     assert not plain["noise_guarded"].any()
     cols = ["regret_mean", "regret_p90", "share_within"]
     assert np.allclose(same[cols], plain[cols], equal_nan=True)
+
+
+def test_static_ranking_prefers_coverage_then_speed():
+    from fp4cost.analysis import static_ranking
+
+    ratio = pd.DataFrame({"fast_partial": [1.0, 1.0, np.nan], "mid": [1.1, 1.2, 1.3], "slow": [1.5, 1.6, 1.7]})
+    assert static_ranking(ratio) == ["mid", "slow", "fast_partial"]
+    # no config legal everywhere: most widely legal first, not the fastest on the shapes it ran
+    ratio2 = pd.DataFrame({"a": [1.0, np.nan, np.nan], "b": [1.4, 1.3, np.nan], "c": [np.nan, 1.2, 1.1]})
+    assert static_ranking(ratio2)[0] == "c"
+
+
+def test_static_illegal_on_test_shape_is_counted():
+    df = synthetic_gemm_sweep(n_configs=12, seed=3)
+    x = df["config"].iloc[0]
+    for c in ["median_us", "median_a_us", "median_b_us"]:
+        df.loc[df["config"] == x, c] *= 0.5            # x is the best config on every shape...
+    sid = df[["shape_M", "shape_N", "shape_K"]].astype(str).agg("x".join, axis=1)
+    df = df[~((df["config"] == x) & (sid == sid.iloc[0]))]   # ...except one shape, where it is not ok
+    ev = evaluate(df, budgets=(1,), folds=4).set_index("method")
+    # in the fold that holds out that shape, x is legal on all training shapes, so it is static
+    assert ev.loc["static", "n_illegal"] == 1
+    assert ev.loc["static_fb", "n_illegal"] == 0
+    assert ev.loc["static", "share_illegal"] == 1 / ev.loc["static", "n_shapes"]
+    for m in ["gbdt", "gbdt_phys", "gbdt_eff", "wave", "random"]:
+        assert ev.loc[m, "n_illegal"] == 0
+    # share_within counts the illegal shape as a miss; the regret columns skip it
+    assert ev.loc["static", "share_within"] <= ev.loc["static_fb", "share_within"]

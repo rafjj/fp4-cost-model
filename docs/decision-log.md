@@ -48,7 +48,8 @@ exists, and every change is recorded here.
 | D18 | 2026-11-24 | Keep 30 repetitions per config; the split-half noise guard is enough | done |
 | D19 | 2026-11-26 | Occupancy follows the CUDA occupancy calculator, checked against the driver; sm_12x caps at 24 CTAs/SM | done `e99d12e` |
 | D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `27feeba`, `f825b2b` |
-| D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done |
+| D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done `6a74476` |
+| D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done |
 
 ---
 
@@ -718,6 +719,48 @@ compares a chosen config with the oracle is computed the same way.
   for most methods). The extra noise draws also changed the toy data, so
   these numbers are not directly comparable with D20's table.
 
+**Status.** Done, `6a74476`.
+
+---
+
+### D22. RQ2: illegal static configs are counted, with a fallback
+
+**In short.** When the static default from the training shapes does not run
+on a held-out shape, `evaluate()` now says so in its own columns instead of
+leaving it to show up only as a missed shape. A second baseline, `static_fb`,
+falls back to the next config in the training ranking. The gate and RQ2 now
+pick the static default with the same code.
+
+**Why.** Raised in code review. Such a shape gave static a NaN regret:
+`share_within` counted it as a miss, while `regret_mean`, `regret_median` and
+`regret_p90` silently skipped it, so the two views of static disagreed and
+neither said why. It is the same distinction as D7 for RQ3: "illegal" and
+"slow" are different findings. Also, `models.best_static` fell back to
+averaging over all configs when none was legal on every training shape, so a
+config that only ran on small shapes could win; the gate
+(`analysis._static_default`) instead restricts to the most widely legal
+configs.
+
+**Details.**
+- `evaluate()` reports `n_shapes`, `n_illegal`, `share_illegal` per (method,
+  k). Illegal here means the config is not `ok` on that shape (illegal
+  launch, compile error, or failed correctness check). Only `static` can be
+  affected: the learned methods and `random` choose among the shape's ok rows,
+  i.e. they get legality for free. That asymmetry is worth stating in the
+  write-up.
+- `share_within` keeps counting an illegal shape as a miss, over all shapes,
+  so the RQ2 criterion's meaning is unchanged. The regret columns cover the
+  shapes with a pick.
+- `static_fb`: the static default, or, where it is not ok, the first config
+  down the training ranking that is (like RQ3's `fallback_config`). This is
+  what a deployed static default with a fallback list would do.
+- `analysis.static_ranking`: most shapes legal first, then lowest geo-mean
+  time/oracle where legal. `_static_default` (gate) takes its first entry,
+  which gives the same choice as before; `models.static_order` uses the same
+  function. A config legal on 99% of training shapes still loses to one legal
+  on all of them, by design: a static default has to run everywhere it was
+  seen.
+
 **Status.** Done.
 
 ---
@@ -770,6 +813,8 @@ compares a chosen config with the oracle is computed the same way.
   `gbdt_phys`, and the `gbdt_eff` variant (D20).
 - `models.evaluate()` now uses the split-half guard, consistent with
   `analysis.py` (D21).
+- Illegal static configs on test shapes counted separately; `static_fb`
+  baseline; one static ranking for gate and RQ2 (D22).
 
 ---
 

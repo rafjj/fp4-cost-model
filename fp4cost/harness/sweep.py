@@ -50,6 +50,23 @@ def _empty_cache():
         torch.cuda.empty_cache()
 
 
+class CudaContextLost(RuntimeError):
+    """A kernel left the CUDA context unusable (e.g. an illegal memory access); nothing else can
+    run in this process. Rows of shapes already finished are in the CSV; restart to resume."""
+
+
+def _cuda_alive() -> bool:
+    """True if the CUDA context still runs work. Errors like an illegal address are sticky: every
+    later call fails, so continuing would mark every remaining config as a runtime error."""
+    if DEVICE != "cuda":
+        return True
+    try:
+        torch.cuda.synchronize()
+        return torch.ones(1, device="cuda").add_(1).item() == 2.0
+    except Exception:
+        return False
+
+
 @dataclass
 class SweepOptions:
     reps: int = 30
@@ -258,13 +275,18 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                     failed_here.append(cfg)
             except AssertionError as e:  # config does not tile this shape (e.g. K % BLOCK_K != 0)
                 status[cfg], detail[cfg] = "not_applicable", str(e)[:160]
-            except Exception as e:  # OutOfResources, compile errors, illegal launches
+            except Exception as e:  # OutOfResources, compile errors, illegal launches, OOM
                 name = type(e).__name__
                 kind = "compile_error" if ("Resources" in name or "Compil" in name) else "runtime_error"
                 status[cfg], detail[cfg] = kind, f"{name}: {str(e).splitlines()[0][:160] if str(e) else ''}"
+                if isinstance(e, torch.cuda.OutOfMemoryError):
+                    _empty_cache()
                 if kind == "runtime_error":
                     traceback.print_exc(limit=1)
-                    _sync()
+                    if not _cuda_alive():
+                        raise CudaContextLost(
+                            f"[{label}] {shape}: config {cfg.key()} left the CUDA context unusable ({detail[cfg]}). "
+                            f"Rows for this shape were not written; restart the sweep to resume.") from e
         if failed_here:
             path = _save_failure(out_csv, backend.name, family, recipe, shape, index, failed_here, detail, run_i)
             print(f"[{label}] {shape}: {len(failed_here)} config(s) wrong on input {index} "

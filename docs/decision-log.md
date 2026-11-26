@@ -53,7 +53,8 @@ exists, and every change is recorded here.
 | D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done `f963192`, `12f1ef2` |
 | D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done `a3bfcca` |
 | D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done `37e94eb` |
-| D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done |
+| D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done `d1ae6d8` |
+| D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done |
 
 ---
 
@@ -941,6 +942,52 @@ kernel as correct, which CLAUDE.md's first rule exists to prevent.
   a 256 x 28672 output while the element-wise bound fails it, and that a
   single sign flip and a NaN fail.
 
+**Status.** Done, `d1ae6d8`.
+
+---
+
+### D27. Strided inputs, and failures in the sweep
+
+**In short.** The kernels now refuse inputs whose columns are not contiguous,
+which they would have handled wrongly without any error, and are tested on
+padded and misaligned inputs, which they handle correctly. The sweep's
+handling of failing configs is now tested, and a failure that breaks the GPU
+context stops the sweep with a clear message instead of a raw traceback.
+
+**Why.** Raised in code review. The harness only passes contiguous tensors,
+but a real caller may pass a column slice of a fused buffer (padded row
+stride, base pointer off the 16-byte alignment Triton specialises on). And
+the sweep must record failing configs and keep going; that path had no
+test.
+
+**Details.**
+- The GEMM kernel adds column offsets without a stride, so packed operands,
+  scales and output must have `stride(1) == 1`; the wrapper now asserts it
+  (the quantizer already did for its input and now does for its outputs).
+  Row strides are supported and passed to the kernels.
+- `tests/test_strides.py`: quantizer and GEMM, both formats, three layouts
+  (padded rows; odd row stride with the base 1 element off; 13 extra columns
+  with offset 5), several configs, M and N tails. Quantizer bit-exact; GEMM
+  within the D26 bound, and the output's padding columns stay NaN (nothing
+  written outside the view). All pass: no kernel change needed.
+- Sweep (`tests/test_backends.py`): a backend raising an assertion, Triton's
+  `OutOfResources`, `torch.cuda.OutOfMemoryError` and a plain runtime error
+  on four configs gives `not_applicable`, `compile_error`, `runtime_error`,
+  `runtime_error` rows with the exception in `detail`, never timed; the
+  healthy config is timed on both shapes and the sweep finishes.
+- Device OOM now also empties the allocator cache before continuing; it stays
+  a `runtime_error` (kernels allocate nothing, so it means the GPU is short
+  of memory, not that the config is illegal; the detail says so).
+- Errors like an illegal memory access are sticky: every later CUDA call
+  fails. Before, the handler's own synchronize raised again and the sweep
+  died with a traceback. Now, after any runtime error, `_cuda_alive()`
+  checks the context; if it is dead the sweep raises `CudaContextLost`
+  naming the config and shape. Finished shapes are already in the CSV.
+- Open: on restart, the sweep resumes at the shape that crashed and runs the
+  same config again, so it would crash again. Options: skip configs listed in
+  a crash file, or write the shape's rows with the crashing config as
+  `runtime_error` before stopping.
+
 **Status.** Done.
 
 ---
@@ -1006,11 +1053,16 @@ kernel as correct, which CLAUDE.md's first rule exists to prevent.
   shapes, failed rows with stale times). No bugs found.
 - GEMM fuzz over 6 configs and ragged shapes; element-wise GEMM check after
   finding that a whole wrong tile could pass the norm check (D26).
+- Strided/misaligned views tested, strided columns refused; sweep failure
+  handling tested; lost CUDA context stops the sweep (D27).
 
 ---
 
 ## Open questions
 
+- **Resuming after a lost CUDA context.** A config that kills the context is
+  run again on restart (D27). Skip it via a crash file, or record it before
+  stopping?
 - **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
   CUDA timing data.
 - **Day-to-day reproducibility.** The reps study measured noise within one

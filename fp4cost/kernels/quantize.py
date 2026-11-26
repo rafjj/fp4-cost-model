@@ -202,6 +202,8 @@ def quantize_triton(
         s = torch.empty((m, k // g), dtype=s_dtype, device=x.device)
     else:
         q, s = out
+    for name, t in (("q", q), ("s", s)):
+        assert t.dim() == 2 and t.stride(1) == 1, f"output {name} must have contiguous columns (stride {t.stride()})"
 
     if recipe.fmt == "nvfp4" and global_scale is None:
         src = apply_hadamard(x, recipe.hadamard, hadamard_seed) if recipe.hadamard else x

@@ -298,3 +298,84 @@ def test_sweep_records_timer_and_one_kernel_per_call(tmp_path, timer):
         assert (df["median_us"] < df["median_event_us"]).all()
     else:
         assert (df["median_us"] == df["median_event_us"]).all()
+
+
+def _raising_backend(cfgs, errors):
+    """Triton backend whose quantize raises errors[i] for cfgs[i]; other configs run normally."""
+    from fp4cost.backends.triton import TritonBackend
+    table = dict(zip(cfgs, errors))
+
+    class Raising(TritonBackend):
+        def quantize(self, x, recipe, cfg, **kw):
+            if cfg in table:
+                raise table[cfg]
+            return super().quantize(x, recipe, cfg, **kw)
+
+    return Raising()
+
+
+@gpu
+def test_sweep_records_failing_configs_and_keeps_going(tmp_path):
+    """Compile errors, out-of-resources, OOM and runtime errors become CSV rows with a status;
+    the healthy config is timed on every shape and the sweep finishes."""
+    from triton.runtime.errors import OutOfResources
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    cfgs = [c for c in get_backend("triton").config_space("quant", MX) if c.BLOCK_M <= 64][:5]
+    errors = [AssertionError("K=256 not divisible by BLOCK_K"), OutOfResources(120000, 101376, "shared memory"),
+              torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB"),
+              RuntimeError("some launch failure")]
+    b = _raising_backend(cfgs[1:], errors)
+    shapes = [{"M": 128, "K": 256, "source": "llama8b_test"}, {"M": 256, "K": 256, "source": "llama8b_test"}]
+    out = str(tmp_path / "t.csv")
+    sweep("quant", MX, shapes, cfgs, device_info(), out, SweepOptions(reps=4, warmup=1, warmup_min_s=0), backend=b)
+    df = pd.read_csv(out)
+    assert len(df) == 2 * 5 and df["shape_M"].nunique() == 2                 # every (shape, config) has a row
+    by = df.groupby("config")
+    want = {cfgs[0].key(): "ok", cfgs[1].key(): "not_applicable", cfgs[2].key(): "compile_error",
+            cfgs[3].key(): "runtime_error", cfgs[4].key(): "runtime_error"}
+    for key, status in want.items():
+        assert (by.get_group(key)["status"] == status).all(), key
+    good = df[df["config"] == cfgs[0].key()]
+    assert good["median_us"].notna().all() and (good["median_us"] > 0).all()
+    bad = df[df["status"] != "ok"]
+    assert bad["median_us"].isna().all()                                    # failed configs are never timed
+    assert df.loc[df["config"] == cfgs[2].key(), "detail"].str.startswith("OutOfResources").all()
+    assert df.loc[df["config"] == cfgs[3].key(), "detail"].str.startswith("OutOfMemoryError").all()
+
+
+@gpu
+def test_sweep_stops_cleanly_when_cuda_context_is_lost(tmp_path, monkeypatch):
+    """An illegal memory access poisons the CUDA context: the sweep must stop with a clear error
+    instead of marking every later config as a runtime error."""
+    from fp4cost.harness import sweep as S
+    from fp4cost.harness.device import device_info
+    cfgs = [c for c in get_backend("triton").config_space("quant", MX) if c.BLOCK_M <= 64][:3]
+    b = _raising_backend(cfgs[1:2], [RuntimeError("CUDA error: an illegal memory access was encountered")])
+    monkeypatch.setattr(S, "_cuda_alive", lambda: False)                  # simulate the dead context
+    out = tmp_path / "t.csv"
+    with pytest.raises(S.CudaContextLost, match=cfgs[1].key()):
+        S.sweep("quant", MX, [{"M": 128, "K": 256, "source": "llama8b_test"}], cfgs, device_info(), str(out),
+                S.SweepOptions(reps=4, warmup=1), backend=b)
+    assert not out.exists() or len(pd.read_csv(out)) == 0                 # no half-written shape
+
+
+@gpu
+def test_sweep_continues_after_a_recoverable_runtime_error(tmp_path, monkeypatch):
+    from fp4cost.harness import sweep as S
+    from fp4cost.harness.device import device_info
+    cfgs = [c for c in get_backend("triton").config_space("quant", MX) if c.BLOCK_M <= 64][:3]
+    b = _raising_backend(cfgs[1:2], [RuntimeError("recoverable")])
+    calls = []
+    monkeypatch.setattr(S, "_cuda_alive", lambda: calls.append(1) or True)
+    out = str(tmp_path / "t.csv")
+    S.sweep("quant", MX, [{"M": 128, "K": 256, "source": "llama8b_test"}], cfgs, device_info(), out,
+            S.SweepOptions(reps=4, warmup=1, warmup_min_s=0), backend=b)
+    df = pd.read_csv(out).set_index("config")
+    assert calls and df.loc[cfgs[1].key(), "status"] == "runtime_error"
+    assert (df.drop(index=cfgs[1].key())["status"] == "ok").all()
+
+
+def test_cuda_alive_on_a_healthy_context():
+    from fp4cost.harness.sweep import _cuda_alive
+    assert _cuda_alive()

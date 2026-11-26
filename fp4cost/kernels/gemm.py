@@ -147,6 +147,11 @@ def gemm_triton(a: QTensor, b: QTensor, config: GemmConfig = DEFAULT_GEMM_CONFIG
     g = a.recipe.group
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.packed.device)
+    # rows may be strided (padded or sliced views); columns must be contiguous: the kernel adds
+    # column offsets without a stride
+    for name, t in (("a.packed", a.packed), ("b.packed", b.packed), ("a.scales", a.scales),
+                    ("b.scales", b.scales), ("out", out)):
+        assert t.dim() == 2 and t.stride(1) == 1, f"{name} must have contiguous columns (stride {t.stride()})"
     is_nv = a.recipe.fmt == "nvfp4"
     if is_nv and alpha is None:
         alpha = (1.0 / (a.global_scale.float() * b.global_scale.float())).reshape(1)

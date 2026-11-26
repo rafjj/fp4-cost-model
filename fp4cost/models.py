@@ -42,6 +42,7 @@ from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
 
 from fp4cost.analysis import RQ2_REGRET, RQ2_ROBUSTNESS_SPLIT, RQ2_SPLIT, apply_clock_rule, static_ranking
 from fp4cost.features import device_peaks
+from fp4cost.reference import GROUP_SIZE
 
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 
@@ -87,11 +88,23 @@ def physics_features(df: pd.DataFrame) -> pd.DataFrame:
             f[c] = df[c].astype(float)
     if "bytes" in df and "G" in df:
         f["log2_bytes_per_cta"] = np.log2((df["bytes"] / df["G"].clip(lower=1)).clip(lower=1))
+    if "cfg_BLOCK_K" in df and "recipe" in df:
+        f["log2_scale_bytes_per_row"] = np.log2(scale_bytes_per_row(df))
     if "bytes" in df and "flops" in df:
         # Trees split one feature at a time, so ratios and maxima of existing columns are new
         # information for them, unlike monotone rescalings of a single column.
         f = f.join(roofline_features(df))
     return f
+
+
+def scale_bytes_per_row(df: pd.DataFrame) -> pd.Series:
+    """Bytes of block scales per row that one CTA stores (quantizer) or loads per K step (GEMM):
+    BLOCK_K / group, one byte per group for both formats. With the row-major [rows, K/group]
+    scale layout these accesses are narrow: 1 byte per row at BLOCK_K = 32 (MXFP4), one full
+    32-byte sector only at BLOCK_K = 1024 (decision D30). It depends on the recipe's group size,
+    which is not a model input, so it is not redundant with cfg_BLOCK_K when recipes are pooled."""
+    group = df["recipe"].astype(str).str.split("-").str[0].map(GROUP_SIZE)
+    return (df["cfg_BLOCK_K"].astype(float) / group).clip(lower=1)
 
 
 def roofline_features(df: pd.DataFrame) -> pd.DataFrame:

@@ -56,7 +56,8 @@ exists, and every change is recorded here.
 | D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done `d1ae6d8` |
 | D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done `26f310c` |
 | D28 | 2026-11-26 | A config that kills the CUDA context gets a crash row; restart runs the rest of the shape and never that config | done `a5ca999` |
-| D29 | 2026-11-26 | GEMM knob EVICT: L2 eviction hints (none / keep A, stream B); doubles the GEMM config space | done |
+| D29 | 2026-11-26 | GEMM knob EVICT: L2 eviction hints (none / keep A, stream B); doubles the GEMM config space | done `606249d` |
+| D30 | 2026-11-26 | Keep small-BLOCK_K quantizer configs despite narrow scale stores; add a scale-bytes-per-row feature; layout question opened | done |
 
 ---
 
@@ -1073,6 +1074,48 @@ shape dependence the project studies.
   space changed (the drawn config was more than 2x slower); they now set it to
   half the shape's fastest time.
 
+**Status.** Done, `606249d`.
+
+---
+
+### D30. Narrow scale stores: keep the configs, add a feature
+
+**In short.** Quantizer configs with a small BLOCK_K write their block scales
+one or two bytes per row at a time, which is inefficient. We keep them in the
+config space so the sweep measures how much it costs, give the models a
+feature for it, and record that the real cause is the scale layout, a
+decision to take before the CUTLASS backend.
+
+**Why.** Raised in code review: at BLOCK_K = 32 and BLOCK_M = 64 (MXFP4),
+a CTA loads 64 B of input and writes 16 B of codes and 1 B of scales per
+row, on 64 rows; the scale store touches 64 sectors for 64 useful bytes.
+
+**Details.**
+- Each CTA stores BLOCK_K / group bytes of scales per row: 1 B at BLOCK_K =
+  32 (MXFP4), 8 B at 256, one full 32 B sector only at 1024. So the scale
+  store is narrow across the whole space, most of all at 32 and 64.
+- The cost is mostly store instructions and L2 requests, not DRAM traffic:
+  the L2 is write-back, neighbouring CTAs fill the rest of each sector, and
+  the scale matrix (e.g. 4096 x 128 B = 512 KB) stays in the 32 MB L2.
+- Quick sweep (CUPTI, 20 random configs, M <= 1024): median time vs the
+  best config 1.51x at BLOCK_K = 32, 1.27x at 64, 1.08x at 256 and 512;
+  every shape's best config used BLOCK_K = 512. Consistent with the
+  mechanism but confounded with BLOCK_M and num_warps; the full sweep will
+  separate them.
+- Why keep the configs: pruning before data hides the effect, and the gate
+  is unaffected (it compares the oracle with the best fixed config, which
+  is never one of these). But they make random-at-k a weaker baseline,
+  which flatters the models' advantage over random in RQ2: the write-up
+  must state the config space, and a comparison on a space without them is
+  a sensible robustness check.
+- Feature: `models.scale_bytes_per_row` = BLOCK_K / group, as
+  `log2_scale_bytes_per_row` in the physics features (GBDT phys and eff).
+  The group (32 MXFP4, 16 NVFP4) is not a model input, so the feature adds
+  information when recipes are pooled. For the GEMM it is the per-row scale
+  load width per K step, the same narrow access on the read side.
+- The cause is the row-major [rows, K / group] scale layout; see the open
+  question on the swizzled layout.
+
 **Status.** Done.
 
 ---
@@ -1149,11 +1192,21 @@ shape dependence the project studies.
   on it, only the undeclared kernels-per-call test failed, as intended.
 - Measured L2 eviction hints with Nsight Compute; added them as the GEMM knob
   `EVICT` (D29).
+- Narrow scale stores in small-BLOCK_K quantizer configs: kept, feature
+  added, layout question opened (D30).
 
 ---
 
 ## Open questions
 
+- **Scale layout: row-major or swizzled.** Our scales are row-major
+  [rows, K / group], which makes scale stores and loads narrow (D30).
+  cuBLASLt, CUTLASS's block-scaled kernels (sm_100 and sm_120) and QuTLASS
+  use a swizzled layout (atoms of 128 rows x 4 scale columns, 512 B
+  contiguous). The CUTLASS GEMM will expect it, so either our quantizer
+  writes it or a conversion kernel is needed and timed. Changing it touches
+  the reference, the quantizer, the GEMM and the tests, and changes what we
+  measure. Decide before the CUTLASS backend (RQ5).
 - **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
   CUDA timing data.
 - **Day-to-day reproducibility.** The reps study measured noise within one

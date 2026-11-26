@@ -523,3 +523,13 @@ def test_clock_rule_ignores_crash_rows():
     # a crash during a re-time (attempt 2) does not make the attempt-1 timings disappear
     late = pd.DataFrame([{**crash, "attempt": 2}, {**hot, "config": "a"}, {**hot, "config": "b"}, other])
     assert set(clock_filter(late).loc[lambda d: d["shape_M"] == 128, "config"]) == {"a", "b"}
+
+
+def test_scale_bytes_per_row_feature():
+    from fp4cost.models import physics_features, scale_bytes_per_row
+    df = pd.DataFrame({"recipe": ["mxfp4-rn-ocp", "nvfp4-rn", "mxfp4-rn-h32-ocp", "nvfp4-sr"],
+                       "cfg_BLOCK_K": [32, 32, 1024, 256]})
+    assert list(scale_bytes_per_row(df)) == [1, 2, 32, 16]          # BLOCK_K / group (32 for MX, 16 for NV)
+    gem = synthetic_gemm_sweep(n_configs=4, seed=0)
+    f = physics_features(gem)
+    assert np.allclose(2 ** f["log2_scale_bytes_per_row"], gem["cfg_BLOCK_K"] / 32)

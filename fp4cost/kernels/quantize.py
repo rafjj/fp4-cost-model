@@ -46,7 +46,13 @@ class QuantConfig:
 
 
 def quant_config_space(recipe: Recipe) -> list[QuantConfig]:
-    """All configs worth trying. Illegal ones (too many registers, etc.) are filtered by the harness."""
+    """All configs worth trying. Illegal ones (too many registers, etc.) are filtered by the harness.
+
+    Small BLOCK_K is kept on purpose (decision D30): with the row-major scale layout each CTA
+    stores BLOCK_K / group bytes of scales per row (1 byte at BLOCK_K = 32 for MXFP4), so those
+    configs pay for many narrow, partial-sector stores. That is a physical effect the models should
+    see, not a reason to prune before measuring; it does make random-at-k a weaker baseline.
+    """
     min_k = max(recipe.group, recipe.hadamard or 0, 32)
     out = []
     for bm, bk, w in itertools.product([1, 2, 4, 8, 16, 32, 64], [32, 64, 128, 256, 512, 1024], [1, 2, 4, 8, 16]):

@@ -533,3 +533,33 @@ def test_scale_bytes_per_row_feature():
     gem = synthetic_gemm_sweep(n_configs=4, seed=0)
     f = physics_features(gem)
     assert np.allclose(2 ** f["log2_scale_bytes_per_row"], gem["cfg_BLOCK_K"] / 32)
+
+
+def test_evaluate_scores_pooled_recipes_per_recipe():
+    # Two recipes share shape keys and config keys. Each (recipe, shape) is its own unit with its
+    # own oracle and static default (D32); before, they were merged into one "shape" and the
+    # oracle came from whichever recipe was faster. nvfp4 here is mxfp4 at 3x the time, so every
+    # ratio-based result must be the same for the two recipes.
+    from fp4cost.models import evaluate, static_order
+    mx = synthetic_gemm_sweep(seed=0).assign(recipe="mxfp4-rn", backend="triton")
+    nv = mx.assign(recipe="nvfp4-rn")
+    for c in ["median_us", "median_a_us", "median_b_us"]:
+        nv[c] = nv[c] * 3
+    ev, rec = evaluate(pd.concat([mx, nv], ignore_index=True), budgets=(1, 4), splits=("shape",),
+                       per_shape=True, verbose=False)
+    alone = evaluate(mx, budgets=(1, 4), splits=("shape",), verbose=False)
+    n_shapes = mx[["shape_M", "shape_N", "shape_K"]].drop_duplicates().shape[0]
+    assert (ev["n_shapes"] == 2 * n_shapes).all()
+    assert (alone["n_shapes"] == n_shapes).all()
+    rec["recipe"] = rec["context"].str.split("/").str[1]
+    rec["shape_only"] = rec["shape"].str.split("|").str[1]
+    for m in ["static", "static_fb"]:
+        r = rec[rec["method"] == m].pivot_table(index=["shape_only", "k"], columns="recipe", values="regret")
+        assert np.allclose(r["mxfp4-rn"], r["nvfp4-rn"], equal_nan=True), m
+        assert (r.min() > -0.5).all()           # a cross-recipe oracle would give about -2/3 or +2
+    # the static methods do not depend on the other recipe's rows at all
+    pooled = ev.set_index(["method", "k"]).loc[["static", "static_fb"], "regret_mean"]
+    single = alone.set_index(["method", "k"]).loc[["static", "static_fb"], "regret_mean"]
+    assert np.allclose(pooled.sort_index(), single.sort_index())
+    with pytest.raises(ValueError, match="per context"):
+        static_order(pd.concat([mx, nv]))

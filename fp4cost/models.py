@@ -45,10 +45,35 @@ from fp4cost.features import device_peaks
 from fp4cost.reference import GROUP_SIZE
 
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
+# What a row's time also depends on besides shape and config (decision D32). A held-out unit in
+# evaluate() is one (context, shape): the same shape under two recipes is two units, each with
+# its own oracle and static default, never mixed.
+CONTEXT_COLS = ["family", "recipe", "l2_mode", "gpu"]
+# Context columns the GBDTs see, as categoricals, so a model trained on pooled recipes can tell
+# them apart (a constant column in single-context data is never split on). The GPU is left to the
+# roofline features.
+CONTEXT_FEATURES = ["family", "recipe", "l2_mode"]
 
 
 def _shape_cols(df):
     return [c for c in SHAPE_COLS if c in df.columns and df[c].notna().any()]
+
+
+def _context_cols(df):
+    return [c for c in CONTEXT_COLS if c in df.columns]
+
+
+def _join(df, cols, sep):
+    return df[cols].astype(str).agg(sep.join, axis=1) if cols else pd.Series("", index=df.index)
+
+
+def context_ids(df: pd.DataFrame) -> pd.Series:
+    return _join(df, _context_cols(df), "/")         # "x" would clash with "mxfp4"
+
+
+def instance_ids(df: pd.DataFrame) -> pd.Series:
+    """One id per (context, shape): the unit evaluate() holds out and scores."""
+    return context_ids(df) + "|" + _join(df, _shape_cols(df), "x")
 
 
 def _cfg_cols(df):
@@ -58,6 +83,7 @@ def _cfg_cols(df):
 def base_features(df: pd.DataFrame) -> pd.DataFrame:
     """Shape columns as log2; config knobs by type (decision D25).
 
+    Context columns (CONTEXT_FEATURES: family, recipe, L2 mode) are added as categoricals.
     Trees only see the order of a numeric column, so log2 of a knob changes nothing for them;
     what matters is that distinct values stay distinct and that non-ordinal knobs are not given
     an order. Numeric knobs pass through as numbers (0 stays distinct from 1, which log2 of a
@@ -67,6 +93,9 @@ def base_features(df: pd.DataFrame) -> pd.DataFrame:
     algorithm id) must be stored as a string to get the categorical treatment.
     """
     f = np.log2(df[_shape_cols(df)].astype(float).clip(lower=1)).add_prefix("log2_")
+    for c in CONTEXT_FEATURES:
+        if c in df.columns:
+            f[f"ctx_{c}"] = df[c].astype(str).astype("category")
     for c in _cfg_cols(df):
         col = df[c]
         if pd.api.types.is_bool_dtype(col):
@@ -207,7 +236,10 @@ class WaveModel:
 
 def static_order(train: pd.DataFrame) -> list[str]:
     """Static-default candidates from the training shapes, with the same rule as the gate
-    (analysis.static_ranking): most widely legal first, then lowest geo-mean time/oracle."""
+    (analysis.static_ranking): most widely legal first, then lowest geo-mean time/oracle.
+    train must hold one context (evaluate() calls it per context)."""
+    if context_ids(train).nunique() > 1:
+        raise ValueError("static_order() is per context (family, recipe, l2_mode, gpu); got several")
     t = train.pivot_table(index=_shape_cols(train), columns="config", values="median_us", aggfunc="min")
     return static_ranking(t.div(t.min(axis=1), axis=0))
 
@@ -233,6 +265,9 @@ SPLITS = ("shape", "projection")
 def cv_groups(df: pd.DataFrame, split: str) -> pd.Series:
     """Group label per row for cross-validation.
 
+    Groups are shape-level, not per context: a held-out shape is held out under every recipe
+    (and family, L2 mode, GPU) at once, so no context leaks that shape's timings into training.
+
     shape:      one group per (M, N, K). A held-out shape usually has neighbours with the same
                 N, K and another M in training, so this mostly tests interpolation in M: a new
                 batch size for a layer the model has seen.
@@ -255,6 +290,10 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     (decision D23). The RQ2 split ("shape": GroupKFold over (M, N, K) with `folds`) decides the
     verdict; the robustness split ("projection": one (N, K) held out at a time) is reported right
     under it and never changes the verdict. See cv_groups.
+
+    The held-out unit is one (context, shape), context = family, recipe, L2 mode, GPU (decision
+    D32): pooled data is scored per unit, with each context's own oracle and static default, and
+    n_shapes counts units. Models train on every context.
 
     Returns one table, primary split first, with one row per (split, method, k): mean/median/p90
     regret, the share of held-out shapes with regret <= `within` (share_within; the threshold is
@@ -310,8 +349,7 @@ def format_evaluation(ev: pd.DataFrame) -> str:
 def _evaluate_split(df, split, budgets, folds, seed, within):
     guarded = _halves(df)
     sel_col, score_col = ("median_a_us", "median_b_us") if guarded else ("median_us", "median_us")
-    sc = _shape_cols(df)
-    shape_id = df[sc].astype(str).agg("x".join, axis=1)
+    inst_id, ctx_id = instance_ids(df), context_ids(df)
     groups = cv_groups(df, split)
     splitter = GroupKFold(n_splits=folds) if split == "shape" else LeaveOneGroupOut()
     rng = np.random.default_rng(seed)
@@ -319,17 +357,21 @@ def _evaluate_split(df, split, budgets, folds, seed, within):
 
     for train_idx, test_idx in splitter.split(df, groups=groups):
         train, test = df.iloc[train_idx], df.iloc[test_idx].copy()
-        order = static_order(train)
-        static = order[0]
+        train_ctx = ctx_id.iloc[train_idx]
+        orders = {c: static_order(train[train_ctx == c]) if (train_ctx == c).any() else []
+                  for c in ctx_id.iloc[test_idx].unique()}
         models = {"gbdt": GBDT(False, seed).fit(train), "gbdt_phys": GBDT(True, seed).fit(train),
                   "gbdt_eff": GBDT(True, seed, target="eff").fit(train),
                   "wave": WaveModel().fit(train)}
         preds = {name: pd.Series(m.predict(test), index=test.index) for name, m in models.items()}
 
-        for sid, g in test.groupby(shape_id.iloc[test_idx].values):
+        for sid, g in test.groupby(inst_id.iloc[test_idx].values):
+            order = orders[ctx_id.loc[g.index[0]]]
+            static = order[0] if order else None
             times = g["median_us"].to_numpy()
             t_sel, t_score = g[sel_col].to_numpy(), g[score_col].to_numpy()
             cfgs = g["config"].to_numpy()
+            assert len(set(cfgs)) == len(cfgs), f"{sid}: a config appears twice in one (context, shape)"
             st_idx = np.flatnonzero(cfgs == static)[:1]
             ok_here = set(cfgs)
             fb = next((c for c in order if c in ok_here), None)
@@ -350,7 +392,8 @@ def _evaluate_split(df, split, budgets, folds, seed, within):
                                     "regret": picked_regret(t_sel, t_score, top), "tau": tau})
 
     r = pd.DataFrame(records)
-    r["group"] = r["shape"].map(dict(zip(shape_id, groups)))
+    r["group"] = r["shape"].map(dict(zip(inst_id, groups)))
+    r["context"] = r["shape"].map(dict(zip(inst_id, ctx_id)))
     out = r.groupby(["method", "k"]).agg(
         n_shapes=("regret", "size"),
         n_illegal=("regret", lambda s: int(s.isna().sum())),

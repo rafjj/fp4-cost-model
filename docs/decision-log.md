@@ -57,7 +57,9 @@ exists, and every change is recorded here.
 | D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done `26f310c` |
 | D28 | 2026-11-26 | A config that kills the CUDA context gets a crash row; restart runs the rest of the shape and never that config | done `a5ca999` |
 | D29 | 2026-11-26 | GEMM knob EVICT: L2 eviction hints (none / keep A, stream B); doubles the GEMM config space | done `606249d` |
-| D30 | 2026-11-26 | Keep small-BLOCK_K quantizer configs despite narrow scale stores; add a scale-bytes-per-row feature; layout question opened | done |
+| D30 | 2026-11-26 | Keep small-BLOCK_K quantizer configs despite narrow scale stores; add a scale-bytes-per-row feature; layout question opened | done `c9ab3b4` |
+| D31 | 2026-11-26 | Review fixes: NVML handle via the device UUID, SR seed in `Backend.quantize`, `n_regs` tested against the driver, script cleanups | done `734d27a` |
+| D32 | 2026-11-26 | Sweep checks poison output buffers and cover every GEMM tile; `evaluate()` scores each (context, shape) separately | done |
 
 ---
 
@@ -1168,6 +1170,61 @@ fixed differently, one confirmed with a test, one guarded, one left as is.
 
 ---
 
+### D32. Correctness checks that see every tile; no mixing of recipes in RQ2
+
+**In short.** Two bugs found in the project review. The sweep's correctness
+check could pass a config that never writes part of its output, and only
+looked at the first 256 rows of a GEMM. `models.evaluate()` merged rows of
+different recipes (or families, L2 modes, GPUs) that share a shape. Both fixed,
+each with tests that fail on the old code.
+
+**Details.**
+- **Unwritten output passed the check.** All configs of a shape share the
+  output buffers, and nothing reset them between configs. A config that skips
+  a tile kept the previous config's correct values there and passed. D26's
+  NaN pre-fill existed only in the fuzz test. Now `check()` poisons the
+  buffers before every check launch, so timed launches are unaffected:
+  - the GEMM output is filled with NaN;
+  - the quantizer's codes and scales get the bitwise complement of the
+    reference, so every byte differs from the right answer.
+- **GEMM rows past 256 were never checked.** The reference was computed for
+  the first 256 rows, which is 3% of an M = 8192 output. Later GROUP_M groups
+  and the M tail went unchecked. `gemm_check_rows` now checks:
+  - every row up to 256;
+  - beyond that, random rows in every 16-row block (the tail block too), at
+    least 256 in total. 16 is the smallest tile height (the FP4 mma is 16
+    rows tall), so every tile of every config has checked rows.
+
+  The rows are seeded per (shape, recipe, input). At M = 8192, N = 28672 that
+  is 512 rows: 2.1 s of reference per input and 1.9 GB peak, measured.
+- **Pooled recipes in `evaluate()`.** It identified a held-out shape by
+  (M, N, K) only. With two recipes in the data, both recipes' configs landed
+  in one "shape": the oracle came from the faster recipe and the static pick
+  could be the other recipe's row. A two-recipe toy set gave 47 "shapes"
+  instead of 72 (recipe, shape) pairs and changed every number with no error.
+  Now:
+  - The held-out unit is one (context, shape), with context = family,
+    recipe, L2 mode, GPU (`instance_ids`), each with its own oracle.
+  - The static default is chosen per context, and `static_order` refuses
+    mixed input.
+  - A config may appear only once per unit (asserted).
+  - CV groups stay at the shape level: a held-out shape is held out under
+    every recipe together, so no recipe leaks that shape's timings into
+    training.
+  - The GBDTs get family, recipe and L2 mode as categorical features
+    (`ctx_*`). A constant column in single-context data is never split on.
+    Without them, a model trained on pooled recipes could not tell the
+    recipes apart.
+  - Per-shape records carry a `context` column.
+- Checked along the way: sklearn's HistGradientBoostingRegressor matches
+  pandas categoricals by value between fit and predict (a test frame holding
+  only some of the categories predicts correctly), so D25's categorical knobs
+  are safe.
+
+**Status.** Done.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -1246,10 +1303,33 @@ fixed differently, one confirmed with a test, one guarded, one left as is.
   off with UUIDs in CUDA_VISIBLE_DEVICES), SR seed in the backend interface,
   `n_regs` tested against the driver, temp cubin cleanup, `--quick` gate
   guard (D31).
+- Whole-project review. Two bugs fixed (D32): sweep checks now poison output
+  buffers and cover every GEMM tile; `evaluate()` no longer merges recipes
+  that share a shape. Protocol findings raised for decision before the week-5
+  run (see open questions): L2 flush state, gate grouping, EVICT cost, decode
+  shapes, RQ2/RQ4 definitions.
 
 ---
 
 ## Open questions
+
+- **L2 flush leaves dirty lines.** `L2Flusher` flushes with `zero_()`, so the
+  timed kernel starts with an L2 full of dirty lines and pays for their write
+  back. Diagnostic with the harness timer, against a flush that leaves L2
+  clean (write, then a read pass): quant M = 1024 configs 1.08x to 1.41x
+  slower; gate_up M = 128 GEMM configs 1.02x to 1.12x, and the best config
+  changes. The penalty depends on the config, so it changes rankings and the
+  spread, not just absolute times. Decide the flush before the week-5 run.
+- **Gate groups are small.** The gate groups by (recipe, L2 regime) within the
+  Llama set: 4 shapes per group for the quantizers, 3 to 11 for the GEMM.
+  p90 over 4 values is nearly the max, and a family passes if any of its 6
+  groups passes. Option: gate over all Llama shapes per (backend, family,
+  recipe), with regime as a breakdown; thresholds unchanged.
+- **EVICT doubles the GEMM space** (D29) on probes that showed no gain; crossing
+  it with a subset of configs would halve the cost.
+- **No decode-size GEMM shapes.** The Llama GEMM set starts at M = 128.
+- **"Within 5%" differs between RQ2 and RQ4.** RQ2 uses the share of shapes
+  (Llama and stress shapes mixed); RQ4 uses the median regret.
 
 - **Scale layout: row-major or swizzled.** Our scales are row-major
   [rows, K / group], which makes scale stores and loads narrow (D30).

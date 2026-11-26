@@ -211,7 +211,9 @@ reports regret at budget k, the share of shapes within `RQ2_REGRET` of the
 oracle (`share_within`), and Kendall tau for each method. It runs two splits
 and prints both tables (decision D23): GroupKFold over (M, N, K) shapes, which
 decides the RQ2 verdict (`RQ2_SPLIT`), and right under it leave-one-(N, K)-out,
-a robustness check for layers never seen that does not affect the verdict. Try it now on toy data:
+a robustness check for layers never seen that does not affect the verdict. Each
+(family, recipe, L2 mode, GPU, shape) is scored on its own, so pooled recipes are
+never mixed (decision D32). Try it now on toy data:
 
 ```python
 from fp4cost.synthetic import synthetic_gemm_sweep

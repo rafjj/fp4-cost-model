@@ -105,9 +105,35 @@ def check_quant(q, ref, x: torch.Tensor, recipe: Recipe) -> tuple[bool, str]:
     return (bias < 1e-2 and rel < 0.3), f"sr_bias={bias:.2e} sr_rel_err={rel:.3f}"
 
 
+# GEMM rows checked against the FP64 reference (decision D32): every row up to CHECK_ROWS, beyond
+# that random rows in every CHECK_ROW_BLOCK-row block, so every output tile of every config has
+# checked rows (16 is the smallest tile height: the FP4 mma is 16 rows tall).
+CHECK_ROWS = 256
+CHECK_ROW_BLOCK = 16
+
+
+def gemm_check_rows(m: int, seed: int, min_rows: int = CHECK_ROWS, block: int = CHECK_ROW_BLOCK) -> torch.Tensor:
+    """Sorted row indices to check in an M-row GEMM output: all rows if m <= min_rows, else at
+    least one random row in every `block`-row block (the tail block included), and at least
+    min_rows rows in total. Seeded, so a failure names rows that can be checked again."""
+    if m <= min_rows:
+        return torch.arange(m)
+    n_blocks = -(-m // block)
+    per = min(block, -(-min_rows // n_blocks))
+    g = torch.Generator().manual_seed(seed)
+    rows = []
+    for b in range(n_blocks):
+        size = min(block, m - b * block)
+        rows.append(b * block + torch.randperm(size, generator=g)[: min(per, size)])
+    return torch.cat(rows).sort().values
+
+
 def check_gemm(c: torch.Tensor, ref_rows: torch.Tensor, abs_rows: torch.Tensor | None = None,
-               k: int | None = None) -> tuple[bool, str]:
+               k: int | None = None, rows: torch.Tensor | None = None) -> tuple[bool, str]:
     """Compare the kernel's output rows with the FP64 reference (decision D26).
+
+    rows: the output rows that ref_rows / abs_rows belong to (gemm_check_rows); default the
+    first ref_rows.shape[0] rows.
 
     Norm check: ||C - ref|| / ||ref|| < 1%. On its own it misses localised errors (one unwritten
     tile in a 256 x 28672 check passes), so with abs_rows = |A| @ |B|^T and K it also checks
@@ -117,7 +143,7 @@ def check_gemm(c: torch.Tensor, ref_rows: torch.Tensor, abs_rows: torch.Tensor |
     seen on real kernels). Both terms carry margin here (4x and 2x). A missing or misplaced
     element is off by about its whole value, far above either term.
     """
-    got = c[: ref_rows.shape[0]].double()
+    got = (c[rows.to(c.device)] if rows is not None else c[: ref_rows.shape[0]]).double()
     err = got - ref_rows
     rel = (err.norm() / ref_rows.norm().clamp_min(1e-30)).item()
     msg = f"rel_err={rel:.2e}"
@@ -130,7 +156,7 @@ def check_gemm(c: torch.Tensor, ref_rows: torch.Tensor, abs_rows: torch.Tensor |
         msg += f", bad_elements={n_bad}, worst={excess.nan_to_num(float('inf')).max().item():.2f}x bound"
         if n_bad:
             r, col = (int(v) for v in bad.nonzero()[0])
-            msg += f", first at ({r}, {col})"
+            msg += f", first at ({int(rows[r]) if rows is not None else r}, {col})"
         ok = ok and n_bad == 0
     return ok, msg
 
@@ -156,6 +182,10 @@ def _setup_quant(backend: Backend, family: str, shape: dict, recipe: Recipe, dev
         return backend.quantize(x, recipe, cfg, global_scale=gs, out=(q_buf, s_buf), rot=rot)
 
     def check(cfg):
+        # Poison the outputs first: every byte differs from the reference, so a region the kernel
+        # never writes fails, instead of passing with an earlier config's correct output (D32).
+        q_buf.copy_(~ref.packed)
+        s_buf.view(torch.uint8).copy_(~ref.scales.view(torch.uint8))
         q, _ = run(cfg)
         _sync()
         return check_quant(q, ref, x, recipe)
@@ -167,14 +197,14 @@ def _setup_quant(backend: Backend, family: str, shape: dict, recipe: Recipe, dev
     return run, check, meta, grid
 
 
-def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev: DeviceInfo, index: int = 0,
-                check_rows: int = 256):
+def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev: DeviceInfo, index: int = 0):
     m, n, k = shape["M"], shape["N"], shape["K"]
     kind = input_kind(index)
     a = quantize(make_input(m, k, input_seed(shape, recipe.tag() + "|a", index), kind, DEVICE, recipe.group), recipe)
     b = quantize(make_input(n, k, input_seed(shape, recipe.tag() + "|b", index), kind, DEVICE, recipe.group), recipe)
-    rows = min(m, check_rows)
-    a_sub = type(a)(a.packed[:rows], a.scales[:rows], a.recipe, a.global_scale)
+    rows = gemm_check_rows(m, input_seed(shape, recipe.tag() + "|rows", index))
+    rows_dev = rows.to(a.packed.device)
+    a_sub = type(a)(a.packed[rows_dev], a.scales[rows_dev], a.recipe, a.global_scale)
     da, db = dequantize(a_sub).double(), dequantize(b).double()
     ref_rows = da @ db.T
     abs_rows = da.abs_() @ db.abs_().T             # in place: db is ~1 GB in FP64 for gate_up
@@ -187,9 +217,10 @@ def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev:
         return backend.gemm(a, b, cfg, out=out, alpha=alpha)
 
     def check(cfg):
+        out.fill_(float("nan"))     # poison: an output tile the kernel never writes fails (D32)
         c, _ = run(cfg)
         _sync()
-        return check_gemm(c, ref_rows, abs_rows, k)
+        return check_gemm(c, ref_rows, abs_rows, k, rows=rows_dev)
 
     bytes_ = gemm_bytes_moved(m, n, k, recipe.group)
     meta = {"bytes": bytes_, "flops": gemm_flops(m, n, k), "regime": features.l2_regime(bytes_, dev.l2_bytes)}

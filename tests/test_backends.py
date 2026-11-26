@@ -68,6 +68,30 @@ def _patched(b, before=None, after=None):
     return Patched()
 
 
+def _leaves_unwritten(b, bad_cfg, region):
+    """The same backend, except that launches of bad_cfg leave `region` of the first output buffer
+    (GEMM: out, quantizer: the packed codes) as it was before the launch: a kernel that never
+    writes part of its output."""
+    cls = type(b)
+
+    class Unwritten(cls):
+        def _keep(self, buf, cfg, launch):
+            saved = buf[region].clone()
+            r = launch()
+            if cfg == bad_cfg:
+                buf[region] = saved
+            return r
+
+        def quantize(self, x, recipe, cfg, *, out, **kw):
+            return self._keep(out[0], cfg, lambda: super(Unwritten, self).quantize(x, recipe, cfg, out=out, **kw))
+
+        def gemm(self, a, bb, cfg, *, out, **kw):
+            return self._keep(out, cfg, lambda: super(Unwritten, self).gemm(a, bb, cfg, out=out, **kw))
+
+    Unwritten.__name__ = f"Unwritten{cls.__name__}"
+    return Unwritten()
+
+
 def test_registry():
     assert "triton" in BACKENDS
     for name in BACKEND_NAMES:
@@ -518,4 +542,44 @@ def test_quantize_seed_drives_stochastic_rounding(backend):
 
     assert torch.equal(run(1), run(1))
     assert not torch.equal(run(1), run(2))
+
+
+@gpu
+@pytest.mark.parametrize("family", ["quant", "gemm"])
+def test_sweep_catches_a_tile_left_unwritten_after_a_correct_config(tmp_path, backend, family):
+    # The output buffers are shared by all configs of a shape. Without poisoning, a config that
+    # never writes a tile would pass on the correct values the previous config left there (D32).
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    _need(backend, family)
+    good, bad = _small_configs(backend, family, MX, 2)
+    region = (slice(0, 16), slice(0, 16))
+    out = str(tmp_path / "t.csv")
+    sweep(family, MX, [SHAPES[family]], [good, bad], device_info(), out,
+          SweepOptions(reps=2, warmup=1, check_seeds=1), backend=_leaves_unwritten(backend, bad, region))
+    df = pd.read_csv(out).set_index("config")
+    assert df.loc[good.key(), "status"] == "ok"
+    assert df.loc[bad.key(), "status"] == "wrong", df.loc[bad.key(), "detail"]
+
+
+@gpu
+def test_sweep_checks_gemm_rows_past_the_first_256(tmp_path, backend):
+    # a wrong tile in the last rows of a 512-row output: the check used to cover rows 0-255 only
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, sweep
+    _need(backend, "gemm")
+    good, bad = _small_configs(backend, "gemm", MX, 2)
+
+    def corrupt_last_rows(cfg, inputs, result):
+        if cfg == bad:
+            o = result[0]
+            o[-16:, :16] += 4 * o.float().abs().max().to(o.dtype) + 1
+        return result
+
+    out = str(tmp_path / "t.csv")
+    sweep("gemm", MX, [{"M": 512, "N": 128, "K": 256, "source": "llama8b_test"}], [good, bad], device_info(), out,
+          SweepOptions(reps=2, warmup=1, check_seeds=1), backend=_patched(backend, after=corrupt_last_rows))
+    df = pd.read_csv(out).set_index("config")
+    assert df.loc[good.key(), "status"] == "ok"
+    assert df.loc[bad.key(), "status"] == "wrong", df.loc[bad.key(), "detail"]
 

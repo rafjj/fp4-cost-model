@@ -171,3 +171,18 @@ def test_check_gemm_catches_localised_errors():
     nan = good.clone()
     nan[0, 0] = float("nan")
     assert not check_gemm(nan, ref, absp, k)[0]
+
+
+@pytest.mark.parametrize("m", [1, 200, 256, 257, 300, 2048, 8192, 8200])
+def test_gemm_check_rows_cover_every_16_row_block(m):
+    # every 16-row block has a checked row (every tile of every config is checked), the tail too
+    from fp4cost.harness.sweep import CHECK_ROW_BLOCK, CHECK_ROWS, gemm_check_rows
+    rows = gemm_check_rows(m, seed=123)
+    assert len(rows) >= min(m, CHECK_ROWS)
+    assert torch.equal(rows, rows.unique()) and int(rows.min()) >= 0 and int(rows.max()) < m
+    blocks = set((rows // CHECK_ROW_BLOCK).tolist())
+    assert blocks == set(range(-(-m // CHECK_ROW_BLOCK)))
+    assert torch.equal(rows, gemm_check_rows(m, seed=123))          # seeded
+    if len(rows) < m:                                               # a sample, not every row
+        assert not torch.equal(rows, gemm_check_rows(m, seed=124))
+

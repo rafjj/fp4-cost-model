@@ -56,6 +56,7 @@ exists, and every change is recorded here.
 | D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done `d1ae6d8` |
 | D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done `26f310c` |
 | D28 | 2026-11-26 | A config that kills the CUDA context gets a crash row; restart runs the rest of the shape and never that config | done `a5ca999` |
+| D29 | 2026-11-26 | GEMM knob EVICT: L2 eviction hints (none / keep A, stream B); doubles the GEMM config space | done |
 
 ---
 
@@ -1026,6 +1027,56 @@ placeholder rows for configs that were never tested.
 
 ---
 
+### D29. L2 eviction hints as a GEMM knob
+
+**In short.** The GEMM can now tell the L2 cache to keep the activations (A)
+and drop the weights (B) first. Whether that helps depends on the shape, so it
+is a config knob (`EVICT`), not a fixed choice, and the sweep decides.
+
+**Why.** Raised in code review: with small M, streaming the weights through
+L2 could evict the activations that every CTA reuses. Measured before
+deciding (Nsight Compute counters, `gate_up`: N = 28672, K = 4096, weights
+~62 MB vs 32 MB of L2; tile 128x128x128, 3 stages, GROUP_M 8):
+
+| | DRAM read | L2 hit | time under ncu |
+|---|---|---|---|
+| M = 128, no hints | 62.8 MB | 46.2% | 266 us |
+| M = 128, A evict_last, B evict_first | 62.7 MB | 46.3% | 254 us |
+| M = 2048, no hints | 129.3 MB | 88.4% | 2.73 ms |
+| M = 2048, A evict_last, B evict_first | 143.6 MB | 87.8% | 2.78 ms |
+
+At M = 128 DRAM traffic is already the compulsory minimum (B once plus A,
+62.7 MB): A is small and hot, and one wave streams ~18 MB of B, less than the
+L2, so A survives without help. The 4% time difference is one profiled run
+(ncu locks clocks and flushes caches) and does not come from DRAM traffic;
+the harness will measure it. At M = 2048 each B tile is reused by 16
+M-tiles in two GROUP_M groups, and evict_first drops B before the second
+group: 11% more DRAM reads. The sign flips with M, which is the kind of
+shape dependence the project studies.
+
+**Details.**
+- `GemmConfig.EVICT` in {"none", "a_last_b_first"}; `EVICT_POLICIES` maps it
+  to `tl.load(eviction_policy=...)` for A and its scales and for B and its
+  scales. Triton emits `createpolicy.fractional.L2::evict_first/last` with
+  `L2::cache_hint`, also on the pipelined `cp.async` path
+  (`tests/test_kernels.py` checks the PTX for 1 and 3 stages). About half
+  of the L2 read sectors carried evict_first in the measurement, so the
+  hardware receives it.
+- Keys are unchanged for `EVICT="none"`; hinted configs get `_ealb`. The
+  knob is a string, so the GBDT treats it as categorical (D25). The CSV gains
+  `cfg_EVICT`; no GEMM results file existed yet, so nothing needs migrating.
+- The GEMM config space doubles (510 -> 1020): full sweeps compile twice as
+  much, or `--max-configs` samples it.
+- `scripts/probe_evict.py` reproduces the measurement under ncu. The fuzz
+  test includes a hinted config; correctness is unaffected.
+- Two tests that made a config "fastest" by halving its time broke when the
+  space changed (the drawn config was more than 2x slower); they now set it to
+  half the shape's fastest time.
+
+**Status.** Done.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -1096,6 +1147,8 @@ placeholder rows for configs that were never tested.
   subclasses whichever backend is under test; a new backend must declare its
   kernels per call. Checked with a throwaway GEMM-only backend: all tests ran
   on it, only the undeclared kernels-per-call test failed, as intended.
+- Measured L2 eviction hints with Nsight Compute; added them as the GEMM knob
+  `EVICT` (D29).
 
 ---
 

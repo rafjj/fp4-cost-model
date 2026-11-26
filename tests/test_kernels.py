@@ -107,3 +107,26 @@ def test_gemm_matches_reference(fmt, cfg):
     c, _ = gemm_triton(a, b, cfg)
     ref = gemm_reference(a, b)
     assert ((c.double() - ref).norm() / ref.norm()).item() < 1e-2
+
+
+def test_gemm_evict_knob_keys_and_space():
+    from fp4cost.kernels.gemm import EVICT_POLICIES, GemmConfig
+    assert GemmConfig(128, 128, 128, 8, 8, 3).key() == "m128_n128_k128_g8_w8_s3"     # key unchanged without hints
+    assert GemmConfig(128, 128, 128, 8, 8, 3, "a_last_b_first").key() == "m128_n128_k128_g8_w8_s3_ealb"
+    space = gemm_config_space(32)
+    assert {c.EVICT for c in space} == set(EVICT_POLICIES)
+    base = {c.key() for c in space if c.EVICT == "none"}
+    assert {c.key().removesuffix("_ealb") for c in space if c.EVICT != "none"} == base   # every config has both
+
+
+@pytest.mark.skipif(INTERPRET, reason="needs compiled PTX")
+@pytest.mark.parametrize("stages", [1, 3])
+def test_gemm_evict_hints_reach_ptx(stages):
+    # the hint must survive into PTX, also on the pipelined cp.async path (num_stages > 1)
+    rec = Recipe("mxfp4", "rn", 0, "ocp")
+    a = quantize(torch.randn(128, 512, device=DEV), rec)
+    for ev, want in [("none", False), ("a_last_b_first", True)]:
+        _, ck = gemm_triton(a, a, GemmConfig(64, 64, 128, 8, 4, stages, ev))
+        ptx = ck.asm["ptx"]
+        assert ("createpolicy.fractional.L2::evict_first" in ptx) == want, ev
+        assert ("createpolicy.fractional.L2::evict_last" in ptx) == want, ev

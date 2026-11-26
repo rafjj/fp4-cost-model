@@ -309,6 +309,7 @@ CUTLASS or CUDA timing data**.
 - [ ] Quick sweep with correct clocks, noise table (week 1-2)
 - [ ] Build QuTLASS and CUTLASS for sm_120 (week 1-2)
 - [ ] Nsight check of the occupancy estimate (week 3-4)
+- [x] L2 eviction-hint knob for the GEMM (`EVICT`, decision D29)
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
 - [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers
 - [ ] `cuda` backend (hand-written), off the critical path

@@ -103,6 +103,7 @@ GEMM_FUZZ_CONFIGS = [
     "m64_n32_k256_g8_w4_s4",    # 4 stages
     "m32_n256_k64_g8_w8_s3",    # very wide N
     "m128_n128_k128_g8_w8_s3",  # the default config
+    "m64_n128_k128_g8_w4_s3_ealb",  # L2 eviction hints (EVICT knob, D29)
 ]
 GEMM_FUZZ_SHAPES = [
     (64, 64, 512),     # tile multiples

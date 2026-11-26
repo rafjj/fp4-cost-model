@@ -308,9 +308,10 @@ def test_static_ranking_prefers_coverage_then_speed():
 def test_static_illegal_on_test_shape_is_counted():
     df = synthetic_gemm_sweep(n_configs=12, seed=3)
     x = df["config"].iloc[0]
-    for c in ["median_us", "median_a_us", "median_b_us"]:
-        df.loc[df["config"] == x, c] *= 0.5            # x is the best config on every shape...
     sid = df[["shape_M", "shape_N", "shape_K"]].astype(str).agg("x".join, axis=1)
+    for c in ["median_us", "median_a_us", "median_b_us"]:
+        fastest = df.groupby(sid)[c].transform("min")
+        df.loc[df["config"] == x, c] = 0.5 * fastest[df["config"] == x]   # x is the best config on every shape...
     df = df[~((df["config"] == x) & (sid == sid.iloc[0]))]   # ...except one shape, where it is not ok
     ev = evaluate(df, budgets=(1,), folds=4, splits=("shape",)).set_index("method")
     # in the fold that holds out that shape, x is legal on all training shapes, so it is static
@@ -424,8 +425,9 @@ def _dirty_sweep(seed=4):
     sid = df[["shape_M", "shape_N", "shape_K"]].astype(str).agg("x".join, axis=1)
     shapes, cfgs = sid.unique(), df["config"].unique()
     x, rare = cfgs[0], cfgs[1]
-    for c in ["median_us", "median_a_us", "median_b_us"]:
-        df.loc[df["config"] == x, c] *= 0.5                                # x: the static default when legal
+    for c in ["median_us", "median_a_us", "median_b_us"]:                 # x: the static default when legal
+        fastest = df.groupby(sid)[c].transform("min")
+        df.loc[df["config"] == x, c] = 0.5 * fastest[df["config"] == x]
     bad = pd.Series(False, index=df.index)
     bad |= (df["config"] == x) & (sid == shapes[0])                        # x fails on one shape only
     for i, c in enumerate(cfgs[1:]):                                       # every other config fails somewhere

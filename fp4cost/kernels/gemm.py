@@ -10,6 +10,9 @@ Knobs exposed (``GemmConfig``):
   BLOCK_K           logical K elements per main-loop iteration
   GROUP_M           tile swizzle for L2 reuse (1 = row-major tile order)
   num_warps, num_stages
+  EVICT             L2 eviction priority for the operand loads (decision D29): "none", or
+                    "a_last_b_first" (keep activations A, stream weights B). Measured on gate_up:
+                    no DRAM saving at M = 128, 11% more DRAM reads at M = 2048, so it is a knob
 
 Inputs follow ``fp4cost.reference.QTensor``: packed [rows, K/2] uint8 codes and
 [rows, K/G] scales (uint8 E8M0 for mxfp4, float8_e4m3fn for nvfp4). For nvfp4
@@ -40,18 +43,27 @@ class GemmConfig:
     GROUP_M: int
     num_warps: int
     num_stages: int
+    EVICT: str = "none"
 
     def as_dict(self):
         return asdict(self)
 
     def key(self) -> str:
+        # EVICT="none" keeps the key it had before the knob existed
+        ev = "" if self.EVICT == "none" else f"_e{EVICT_SHORT[self.EVICT]}"
         return (f"m{self.BLOCK_M}_n{self.BLOCK_N}_k{self.BLOCK_K}_g{self.GROUP_M}"
-                f"_w{self.num_warps}_s{self.num_stages}")
+                f"_w{self.num_warps}_s{self.num_stages}{ev}")
 
     def smem_bytes(self, group: int) -> int:
         """Rough shared-memory estimate per CTA: pipelined A/B tiles + their scales."""
         per_stage = (self.BLOCK_M + self.BLOCK_N) * (self.BLOCK_K // 2 + self.BLOCK_K // group)
         return per_stage * self.num_stages
+
+
+# EVICT value -> (eviction_policy for A and its scales, for B and its scales). Triton turns these
+# into createpolicy.fractional.L2::evict_* hints, also on the pipelined cp.async path.
+EVICT_POLICIES = {"none": ("", ""), "a_last_b_first": ("evict_last", "evict_first")}
+EVICT_SHORT = {"a_last_b_first": "alb"}
 
 
 # sm_120 opt-in shared memory per block is ~99 KB (vs ~227 KB on sm_100).
@@ -61,10 +73,10 @@ SM120_SMEM_LIMIT = 99 * 1024
 
 def gemm_config_space(group: int = 32, smem_limit: int = SM120_SMEM_LIMIT) -> list[GemmConfig]:
     out = []
-    for bm, bn, bk, gm, w, st in itertools.product(
-        [16, 32, 64, 128], [32, 64, 128, 256], [64, 128, 256], [1, 8], [4, 8], [2, 3, 4]
+    for bm, bn, bk, gm, w, st, ev in itertools.product(
+        [16, 32, 64, 128], [32, 64, 128, 256], [64, 128, 256], [1, 8], [4, 8], [2, 3, 4], list(EVICT_POLICIES)
     ):
-        c = GemmConfig(bm, bn, bk, gm, w, st)
+        c = GemmConfig(bm, bn, bk, gm, w, st, ev)
         if c.smem_bytes(group) > smem_limit:
             continue
         if bm * bn > 128 * 128 and w < 8:  # big tiles need more warps to hold the accumulator
@@ -87,6 +99,8 @@ def _block_scaled_gemm_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
+    EV_A: tl.constexpr,
+    EV_B: tl.constexpr,
 ):
     # ---- tile swizzle: GROUP_M rows of tiles are walked column by column for L2 reuse
     pid = tl.program_id(0)
@@ -113,12 +127,12 @@ def _block_scaled_gemm_kernel(
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for _ in range(0, tl.cdiv(K, BLOCK_K)):
-        a = tl.load(a_ptrs, mask=m_mask, other=0)
-        b = tl.load(b_ptrs, mask=n_mask, other=0)
+        a = tl.load(a_ptrs, mask=m_mask, other=0, eviction_policy=EV_A)
+        b = tl.load(b_ptrs, mask=n_mask, other=0, eviction_policy=EV_B)
         # Scales arrive as raw bytes (uint8) for both formats: Triton can't fill masked
         # lanes of an fp8 load with an integer 0, so NVFP4's E4M3 scales are bitcast here.
-        sa = tl.load(sa_ptrs, mask=m_mask, other=0)
-        sb = tl.load(sb_ptrs, mask=n_mask, other=0)
+        sa = tl.load(sa_ptrs, mask=m_mask, other=0, eviction_policy=EV_A)
+        sb = tl.load(sb_ptrs, mask=n_mask, other=0, eviction_policy=EV_B)
         if HAS_ALPHA:
             sa = sa.to(tl.float8e4nv, bitcast=True)
             sb = sb.to(tl.float8e4nv, bitcast=True)
@@ -168,6 +182,8 @@ def gemm_triton(a: QTensor, b: QTensor, config: GemmConfig = DEFAULT_GEMM_CONFIG
         BLOCK_N=config.BLOCK_N,
         BLOCK_K=config.BLOCK_K,
         GROUP_M=config.GROUP_M,
+        EV_A=EVICT_POLICIES[config.EVICT][0],
+        EV_B=EVICT_POLICIES[config.EVICT][1],
         num_warps=config.num_warps,
         num_stages=config.num_stages,
     )

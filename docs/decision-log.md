@@ -51,7 +51,8 @@ exists, and every change is recorded here.
 | D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done `6a74476` |
 | D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done `862791f` |
 | D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done `f963192`, `12f1ef2` |
-| D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done |
+| D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done `a3bfcca` |
+| D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done |
 
 ---
 
@@ -859,6 +860,38 @@ RQ2 look better for the other methods than it should.
   formulation (README caveat). The relative-error fit should carry over when
   that is built.
 
+**Status.** Done, `a3bfcca`; the weight conventions per library are in
+`rel_lstsq`'s docstring (`d603076`).
+
+---
+
+### D25. Knob features by type
+
+**In short.** The GBDTs used to take log2 of every config knob. That is
+harmless for the current knobs (all ordinal numbers), but it erased boolean
+knobs and would crash on named ones. Knobs are now encoded by type, and
+non-numeric ones are passed to the trees as categories.
+
+**Why.** Raised in code review, ahead of the planned knobs: persistent
+scheduling (boolean), split-K (may include 0 or 1), and the CUTLASS backend's
+schedule and tile names (strings, no order). Treating a non-ordinal knob as a
+number invents an order that the trees then split on.
+
+**Details.**
+- The old encoding was `log2(clip(x, 1))`: True, False, 0 and 1 all became
+  0, so a boolean knob was invisible; strings failed in `astype(float)`.
+- `base_features` now: numeric knobs pass through unchanged (trees only see
+  the order, so log2 never mattered for them); booleans become 0/1; anything
+  else becomes a pandas categorical. `HistGradientBoostingRegressor` gets
+  `categorical_features="from_dtype"`. Shape columns keep log2.
+- Checked in sklearn 1.9.1: categories are matched by value between fit and
+  predict even when the test fold has a different category list, and an
+  unseen value is treated as missing instead of failing.
+- An integer-coded knob without an order (an algorithm id) has to be stored
+  as a string to be treated as a category; dtype is the only signal.
+- On the current knobs the evaluation is identical to before (checked on
+  the toy sweep: same regret, share and tau for every method).
+
 **Status.** Done.
 
 ---
@@ -916,6 +949,7 @@ RQ2 look better for the other methods than it should.
 - RQ2 held-out shapes: shape split decides, projection split reported
   right under it (D23).
 - Wave model fit on relative error instead of linear time (D24).
+- GBDT knob features encoded by type; categorical knobs supported (D25).
 
 ---
 

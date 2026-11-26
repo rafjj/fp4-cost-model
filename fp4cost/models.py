@@ -55,8 +55,26 @@ def _cfg_cols(df):
 
 
 def base_features(df: pd.DataFrame) -> pd.DataFrame:
-    cols = _shape_cols(df) + _cfg_cols(df)
-    return np.log2(df[cols].astype(float).clip(lower=1)).add_prefix("log2_")
+    """Shape columns as log2; config knobs by type (decision D25).
+
+    Trees only see the order of a numeric column, so log2 of a knob changes nothing for them;
+    what matters is that distinct values stay distinct and that non-ordinal knobs are not given
+    an order. Numeric knobs pass through as numbers (0 stays distinct from 1, which log2 of a
+    clipped value lost); booleans become 0/1; strings and other non-numeric knobs (e.g. a CUTLASS
+    schedule name) become pandas categoricals, which HistGradientBoostingRegressor treats as
+    categorical (categorical_features="from_dtype"). An integer-coded knob with no order (an
+    algorithm id) must be stored as a string to get the categorical treatment.
+    """
+    f = np.log2(df[_shape_cols(df)].astype(float).clip(lower=1)).add_prefix("log2_")
+    for c in _cfg_cols(df):
+        col = df[c]
+        if pd.api.types.is_bool_dtype(col):
+            f[c] = col.astype(int)
+        elif pd.api.types.is_numeric_dtype(col):
+            f[c] = col.astype(float)
+        else:
+            f[c] = col.astype(str).astype("category")
+    return f
 
 
 def physics_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -111,7 +129,8 @@ class GBDT:
         assert target in ("time", "eff")
         assert physics or target == "time", "the efficiency target needs the roofline (physics) columns"
         self.physics, self.target = physics, target
-        self.m = HistGradientBoostingRegressor(max_iter=400, learning_rate=0.05, max_leaf_nodes=31, random_state=seed)
+        self.m = HistGradientBoostingRegressor(max_iter=400, learning_rate=0.05, max_leaf_nodes=31, random_state=seed,
+                                               categorical_features="from_dtype")
 
     def _x(self, df):
         return (physics_features if self.physics else base_features)(df)

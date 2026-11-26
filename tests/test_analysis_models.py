@@ -383,3 +383,33 @@ def test_rel_lstsq_fits_small_values_too():
     rel = rel_lstsq(x, y)
     assert rel_err(rel)[:10].mean() < 0.2 * rel_err(ols)[:10].mean()
     assert np.mean(rel_err(rel) ** 2) <= np.mean(rel_err(ols) ** 2)   # it minimises relative error
+
+
+def test_base_features_knob_types():
+    from fp4cost.models import GBDT, base_features
+
+    df = synthetic_gemm_sweep(n_configs=10, seed=0)
+    rng = np.random.default_rng(0)
+    df["cfg_persistent"] = rng.random(len(df)) < 0.5                       # boolean knob
+    df["cfg_schedule"] = rng.choice(["coop", "pingpong", "basic"], len(df))  # non-ordinal knob
+    df["cfg_split_k"] = rng.choice([0, 1, 3], len(df))                      # 0 and 1 must stay distinct
+    f = base_features(df)
+    assert set(f["cfg_persistent"].unique()) == {0, 1}
+    assert isinstance(f["cfg_schedule"].dtype, pd.CategoricalDtype)
+    assert f["cfg_split_k"].nunique() == 3
+    assert (f["cfg_BLOCK_M"] == df["cfg_BLOCK_M"]).all()
+    m = GBDT(False).fit(df)
+    assert m.m.is_categorical_[list(f.columns).index("cfg_schedule")]
+    assert np.isfinite(m.predict(df.iloc[:5].assign(cfg_schedule="unseen"))).all()   # unseen value: no crash
+
+
+def test_gbdt_uses_a_categorical_knob():
+    from fp4cost.models import GBDT
+
+    # time depends only on a non-ordinal knob; a categorical split recovers it exactly
+    df = synthetic_gemm_sweep(n_configs=6, seed=0)
+    effect = {"b": 1.0, "a": 3.0, "c": 2.0}
+    df["cfg_schedule"] = np.resize(list(effect), len(df))
+    df["median_us"] = df["cfg_schedule"].map(effect) * 10
+    pred = np.exp(GBDT(False).fit(df).predict(df))
+    assert np.allclose(pred, df["median_us"], rtol=0.02)

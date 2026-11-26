@@ -50,7 +50,8 @@ exists, and every change is recorded here.
 | D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `27feeba`, `f825b2b` |
 | D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done `6a74476` |
 | D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done `862791f` |
-| D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done |
+| D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done `f963192`, `12f1ef2` |
+| D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done |
 
 ---
 
@@ -814,7 +815,51 @@ decides, the projection split is reported.
   projection, gbdt_phys reached 17% on `gate_up` and 12% on `down`.
 
 **Status.** Done. Split option in `f963192`; both splits, verdict rule and
-printing in the commit that adds this entry.
+printing in `12f1ef2`.
+
+---
+
+### D24. The wave model fits relative error
+
+**In short.** The wave model's least-squares fit now measures each shape's
+error relative to its time, so a 1 us miss on a 5 us kernel counts as much as
+a 400 us miss on a 2 ms kernel. Before, the largest shapes decided the fit and
+the model was nearly blind on small ones.
+
+**Why.** Raised in code review. The GBDTs fit log time, i.e. relative error,
+which matches regret (a ratio). The wave model fit linear time: with
+latencies spanning 5 us to 2 ms (28 us to 29 ms on the toy data), the
+residuals of big shapes are hundreds of times larger and dominate the squared
+error. A baseline that is weak for a fixable reason makes the comparison in
+RQ2 look better for the other methods than it should.
+
+**Details.**
+- `models.rel_lstsq`: scale each row of the design matrix and the target by
+  1/y and solve ordinary least squares; this minimises sum(((pred - y) / y)^2).
+  In weighted-least-squares terms the weights are 1/y^2 (weights 1/y would
+  minimise sum(r^2 / y), a halfway point). The model stays linear in its
+  coefficients, so no change to its form or to `predict`.
+- Weighting by the measured y gives a little more weight to points that came
+  out fast by chance. A second pass weighted by the fitted values instead
+  gave identical results on the toy data, so the simple version is kept.
+- Toy GEMM sweep, 3 seeds, k = 1:
+
+  | | before | after |
+  |---|---|---|
+  | shape split: mean regret | 7.9% | 0.6% |
+  | shape split: share within 5% | 66.7% | 79.6% |
+  | projection split: mean regret | 7.2% | 1.0% |
+  | Kendall tau | 0.80 | 0.90 |
+  | tau, smaller half of the shapes | 0.73 | 0.89 |
+
+  The toy generator is close to linear in waves per config, which favours
+  this model; on real data the gain should be smaller, but the reason for it
+  (regret is relative) holds regardless.
+- Still a simplified wave-linear model, not WaveTune's piecewise bilinear
+  formulation (README caveat). The relative-error fit should carry over when
+  that is built.
+
+**Status.** Done.
 
 ---
 
@@ -870,6 +915,7 @@ printing in the commit that adds this entry.
   baseline; one static ranking for gate and RQ2 (D22).
 - RQ2 held-out shapes: shape split decides, projection split reported
   right under it (D23).
+- Wave model fit on relative error instead of linear time (D24).
 
 ---
 

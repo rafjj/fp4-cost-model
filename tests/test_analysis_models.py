@@ -369,3 +369,17 @@ def test_robustness_split_skipped_with_one_group():
     one = df[(df["shape_N"] == 4096) & (df["shape_K"] == 4096)]
     ev = evaluate(one, budgets=(1,), folds=2, verbose=False)
     assert set(ev["split"]) == {"shape"}
+
+
+def test_rel_lstsq_fits_small_values_too():
+    from fp4cost.models import rel_lstsq
+
+    # a line cannot fit t = 5 + w^2 over 6..10005 us; plain least squares gives up on the small end
+    w = np.arange(1, 101, dtype=float)
+    y = 5 + w ** 2
+    x = np.column_stack([np.ones_like(w), w])
+    rel_err = lambda c: np.abs(x @ c - y) / y
+    ols = np.linalg.lstsq(x, y, rcond=None)[0]
+    rel = rel_lstsq(x, y)
+    assert rel_err(rel)[:10].mean() < 0.2 * rel_err(ols)[:10].mean()
+    assert np.mean(rel_err(rel) ** 2) <= np.mean(rel_err(ols) ** 2)   # it minimises relative error

@@ -127,8 +127,18 @@ class GBDT:
         return self.m.predict(self._x(df)) + self._offset(df)
 
 
+def rel_lstsq(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Least squares on relative error: minimises sum(((x @ c - y) / y)^2), i.e. each row scaled
+    by 1/y (weighted least squares with weights 1/y^2). Latencies span ~1000x across shapes; plain
+    least squares would fit the largest shapes and ignore the small ones, while regret is a ratio.
+    """
+    w = 1.0 / y
+    return np.linalg.lstsq(x * w[:, None], y * w, rcond=None)[0]
+
+
 class WaveModel:
-    """Per config c: t = a_c + b_c * waves + d_c * waves * work_per_cta, fit by least squares.
+    """Per config c: t = a_c + b_c * waves + d_c * waves * work_per_cta, fit on relative error
+    (rel_lstsq, decision D24), like the GBDTs, which fit log time.
 
     work_per_cta = flops/G for GEMM, bytes/G for the memory-bound quantizers.
     Configs seen on fewer than 3 training shapes fall back to a pooled fit.
@@ -143,10 +153,10 @@ class WaveModel:
     def fit(self, df):
         self.coef = {}
         x, y = self._design(df), df["median_us"].to_numpy()
-        self.pooled = np.linalg.lstsq(x, y, rcond=None)[0]
+        self.pooled = rel_lstsq(x, y)
         for cfg, idx in df.groupby("config").indices.items():
             if len(idx) >= 3:
-                self.coef[cfg] = np.linalg.lstsq(x[idx], y[idx], rcond=None)[0]
+                self.coef[cfg] = rel_lstsq(x[idx], y[idx])
         return self
 
     def predict(self, df):

@@ -291,9 +291,9 @@ CUTLASS or CUDA timing data**.
   3.5 us per call on small kernels and stepped in about 1 us, which compressed
   config ratios toward 1. `--timer events` remains as a fallback; each row
   records the timer used and the kernels per call.
-- **Occupancy** in `features.py` is an analytic estimate; validate it in Nsight
-  (weeks 1-2, step 7). `MAX_CTAS_PER_SM` for sm_120 should be confirmed with
-  `deviceQuery`.
+- **Occupancy** in `features.py` is theoretical occupancy, following the CUDA
+  occupancy calculator and tested against the driver (decision D19). Achieved
+  occupancy in Nsight is still to check (weeks 3-4).
 - **The wave model** in `models.py` is a simplified per-config wave-linear
   model, not a reproduction of WaveTune. Read the paper's piecewise-bilinear
   formulation and extend it once real data is in.

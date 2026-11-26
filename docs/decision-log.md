@@ -46,6 +46,8 @@ exists, and every change is recorded here.
 | D16 | 2026-11-24 | The NVFP4 mismatch was a reference bug: compute scales with true division | done `4c83aa8` |
 | D17 | 2026-11-24 | Time kernels with CUPTI kernel durations instead of CUDA events | done `600394e` |
 | D18 | 2026-11-24 | Keep 30 repetitions per config; the split-half noise guard is enough | done |
+| D19 | 2026-11-26 | Occupancy follows the CUDA occupancy calculator, checked against the driver; sm_12x caps at 24 CTAs/SM | done `e99d12e` |
+| D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `27feeba`, this commit |
 
 ---
 
@@ -574,6 +576,112 @@ RQ2) before week 5.
 
 ---
 
+### D19. Occupancy follows the CUDA occupancy calculator
+
+**In short.** The estimate of how many CTAs fit on one SM now uses the same
+rules as NVIDIA's occupancy calculator, and a test compares it with the
+driver's own answer on real compiled kernels. The old formula slightly
+overestimated occupancy, and it allowed 32 CTAs per SM where sm_120 allows 24.
+
+**Why.** Occupancy feeds the wave features (`slots`, `waves`, `tail_util`)
+used by `gbdt_phys` and the wave model, so an error in it moves those
+features. Raised in code review: registers are allocated per warp, not per
+CTA.
+
+**Details.**
+- Ported from `cudaOccMaxBlocksPerSMRegsLimit` and
+  `cudaOccMaxBlocksPerSMSmemLimit` in `cuda_occupancy.h` (CUDA 13):
+  - registers go to warps in 256-register units, i.e. registers per thread
+    are effectively rounded up to a multiple of 8. The old code rounded the
+    whole CTA, which undercounts whenever `n_regs` is not a multiple of 8;
+  - each of the 4 SM sub-partitions owns a quarter of the register file and
+    is filled separately, so the floor is taken per sub-partition (up to 3
+    warps fewer than flooring over the whole SM);
+  - a CTA cannot launch if it needs more than 65,536 registers, if it would
+    with its warp count rounded up to a multiple of 4 (the hardware's check),
+    or above 256 registers per thread;
+  - shared memory per CTA is rounded up to 128 bytes after the 1 KB
+    reservation.
+- `MAX_CTAS_PER_SM` for sm_120/121 was 32, citing the programming guide; the
+  header and the driver both say 24. This was the larger error: every 1-warp
+  quantizer config was affected.
+- Validation: `tests/test_occupancy.py` checks `ctas_per_sm` against
+  `cuOccupancyMaxActiveBlocksPerMultiprocessor` on 6 quantizer and 5 GEMM
+  kernels (GEMMs cover the shared-memory limit), plus hand-worked edge
+  cases. A one-off run over all 185 NVFP4 quantizer configs had 10
+  mismatches before the CTA cap fix, all 1-warp configs (32 vs 24).
+- On the quick-sweep CSV's 36 distinct (warps, registers) pairs, the register
+  rules alone lowered 4 by one CTA (all from the per-sub-partition floor);
+  the cap lowered every 1-warp config to 24.
+- This is theoretical occupancy. Achieved occupancy in Nsight is still a
+  separate check (README, weeks 3-4).
+
+**Status.** Done, `e99d12e`. The derived columns in
+`results/triton_quant_nvidia_geforce_rtx_5060_ti_quick.csv` were computed
+with the old formula; the next sweep replaces them.
+
+---
+
+### D20. Roofline features for GBDT, and an efficiency-target variant
+
+**In short.** `gbdt_phys` now also sees each shape's roofline time and its
+arithmetic intensity relative to the GPU's ridge point. A new method,
+`gbdt_eff`, uses the same features but predicts how far a kernel is from its
+roofline instead of its raw time. Both are in the RQ2 comparison from the
+first real GEMM data on.
+
+**Why.** Raised in code review. Trees split on one column at a time, so a
+rescaling of an existing column adds nothing, but a ratio (flops / bytes) or a
+maximum (the roofline) of two columns is new information that trees can only
+approximate with many splits. Intensity says whether a shape is memory- or
+compute-bound, which is what decides which configs win. Separately, trees
+cannot extrapolate: a shape larger than anything in training lands in a
+boundary leaf. Predicting `log(latency / roofline)` lets the analytic formula
+carry the scale and leaves the trees only the efficiency, which stays in a
+narrow range across sizes.
+
+**Details.**
+- `models.roofline_features`: `log2_roofline_us` = log2 max(bytes / DRAM
+  bandwidth, flops / FP4 peak), and `log2_ai_over_ridge` = log2 of (flops /
+  bytes) / (peak / bandwidth), dimensionless: < 0 memory-bound, > 0
+  compute-bound. Quantizers (flops = 0) get only the roofline time, which is
+  then bytes / bandwidth and adds nothing over `log2_bytes`.
+- Peaks are spec-sheet values in `features.DEVICE_PEAKS`, keyed by the `gpu`
+  column (5060 Ti: 448 GB/s, 380 TFLOPS dense FP4). On one GPU they only shift
+  the features by a constant, which trees ignore; they matter when GPUs are
+  pooled (RQ4). The roofline uses DRAM bandwidth even for shapes that fit in
+  L2, so it is a loose bound there.
+- `GBDT(target="eff")` fits `log(median_us) - log(roofline_us)` and adds the
+  roofline back at prediction. The roofline is the same for every config of a
+  shape, so this changes what the trees learn, not how a perfect model would
+  rank. `gbdt_phys` keeps predicting log time, so the original ablation
+  (`gbdt` vs `gbdt_phys`) still answers RQ2; `gbdt_eff` is an extra method,
+  not a replacement. No threshold or criterion changes.
+- Synthetic GEMM sweep, 3 seeds (the generator has a max(compute, memory)
+  structure, so it favours the efficiency target by construction; real data
+  decides):
+
+  | method | CV regret k=1 | CV regret k=4 | extrapolation regret k=1 | k=4 | extrapolation abs. log error |
+  |---|---|---|---|---|---|
+  | gbdt | 7.3% | 3.8% | 4.2% | 0.9% | 1.84 |
+  | gbdt_phys, before D20 | 7.0% | 2.0% | | | |
+  | gbdt_phys | 6.4% | 2.4% | 28.4% | 11.5% | 1.61 |
+  | gbdt_eff | 3.9% | 0.6% | 11.3% | 5.0% | 0.10 |
+
+  CV is leave-shapes-out (`evaluate`). Extrapolation trains on the shapes
+  with below-median flops and tests on the rest. The new features alone are
+  within noise. `gbdt_eff` is clearly best under CV and predicts absolute
+  times far better when extrapolating, but plain `gbdt` ranks best there: its
+  ranking rests on config columns alone, while out-of-range wave and size
+  features send `gbdt_phys` and `gbdt_eff` into the wrong leaves. Worth
+  watching on real data; an extrapolation split may deserve a place in the
+  RQ2 report.
+
+**Status.** Done: features in `27feeba`; `gbdt_eff` in the commit that adds
+this entry.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -612,6 +720,14 @@ RQ2) before week 5.
   wrappers launched inside timed calls (D17).
 - Quick sweep with all fixes: correct, warm, CUPTI-timed.
 - Reps study: 30 repetitions per config is plenty (D18).
+
+### 2026-11-26
+
+- Code review of `features.py`: occupancy now follows the CUDA occupancy
+  calculator and is tested against the driver, which also exposed the wrong
+  CTA cap for sm_120 (D19).
+- Code review of `models.py`: roofline and intensity features for
+  `gbdt_phys`, and the `gbdt_eff` variant (D20).
 
 ---
 

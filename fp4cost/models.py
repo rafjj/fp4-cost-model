@@ -9,6 +9,8 @@ Methods (the plan's trimmed baseline set):
   random      k random legal configs
   gbdt        gradient-boosted trees on shape + knob features
   gbdt_phys   the same, plus wave/byte/roofline features   <- the RQ2 ablation
+  gbdt_eff    gbdt_phys features, but predicts log(latency / roofline): the analytic roofline
+              supplies the scale and the trees learn only the efficiency (decision D20)
   wave        per-config linear model in wave terms, a simplified WaveTune-style
               baseline (NOT a reproduction of the paper; extend it in week 6-7)
 
@@ -81,20 +83,35 @@ def roofline_features(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def log_roofline_us(df: pd.DataFrame) -> pd.Series:
+    return roofline_features(df)["log2_roofline_us"] * math.log(2)
+
+
 class GBDT:
-    def __init__(self, physics: bool, seed: int = 0):
-        self.physics = physics
+    """target="time" predicts log(latency); target="eff" predicts log(latency / roofline) and adds
+    the roofline back at prediction time. The roofline is the same for every config of a shape, so
+    "eff" changes what the trees have to learn, not how a perfect model would rank configs. Trees
+    cannot extrapolate past the training range; with "eff" only the efficiency has to stay in range.
+    """
+
+    def __init__(self, physics: bool, seed: int = 0, target: str = "time"):
+        assert target in ("time", "eff")
+        assert physics or target == "time", "the efficiency target needs the roofline (physics) columns"
+        self.physics, self.target = physics, target
         self.m = HistGradientBoostingRegressor(max_iter=400, learning_rate=0.05, max_leaf_nodes=31, random_state=seed)
 
     def _x(self, df):
         return (physics_features if self.physics else base_features)(df)
 
+    def _offset(self, df):
+        return log_roofline_us(df).to_numpy() if self.target == "eff" else 0.0
+
     def fit(self, df):
-        self.m.fit(self._x(df), np.log(df["median_us"]))
+        self.m.fit(self._x(df), np.log(df["median_us"]).to_numpy() - self._offset(df))
         return self
 
     def predict(self, df):
-        return self.m.predict(self._x(df))
+        return self.m.predict(self._x(df)) + self._offset(df)
 
 
 class WaveModel:
@@ -152,6 +169,7 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
         train, test = df.iloc[train_idx], df.iloc[test_idx].copy()
         static = best_static(train)
         models = {"gbdt": GBDT(False, seed).fit(train), "gbdt_phys": GBDT(True, seed).fit(train),
+                  "gbdt_eff": GBDT(True, seed, target="eff").fit(train),
                   "wave": WaveModel().fit(train)}
         preds = {name: pd.Series(m.predict(test), index=test.index) for name, m in models.items()}
 

@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -44,6 +45,18 @@ def test_models_beat_random_on_toy_data():
     ev = evaluate(df, budgets=(4,), folds=3).set_index("method")
     assert ev.loc["gbdt_phys", "regret_mean"] < ev.loc["random", "regret_mean"]
     assert ev.loc["wave", "regret_mean"] < ev.loc["random", "regret_mean"]
+    assert ev.loc["gbdt_eff", "regret_mean"] < ev.loc["random", "regret_mean"]
+
+
+def test_gbdt_eff_adds_roofline_back():
+    from fp4cost.models import GBDT, log_roofline_us
+
+    df = synthetic_gemm_sweep(n_configs=10, seed=0)
+    m = GBDT(True, target="eff").fit(df)
+    # residual target is near zero on average; predictions come back on the log-time scale
+    resid = m.m.predict(m._x(df))
+    assert np.allclose(m.predict(df), resid + log_roofline_us(df).to_numpy())
+    assert abs(np.mean(m.predict(df) - np.log(df["median_us"]))) < 0.05
 
 
 def _row(m, cfg, t, source="llama8b_qkv", recipe="mxfp4-rn", a=None, b=None):
@@ -242,9 +255,6 @@ def test_clock_rule_ignores_unknown_clocks_and_old_data():
 
 
 def test_roofline_features():
-    import numpy as np
-    import pandas as pd
-
     from fp4cost.models import roofline_features
 
     # ridge on the 5060 Ti: 380e12 / 448e9 ~ 848 flop/byte

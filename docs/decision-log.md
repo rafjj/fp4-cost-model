@@ -53,6 +53,7 @@ exists, and every change is recorded here.
 | D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done `f963192`, `12f1ef2` |
 | D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done `a3bfcca` |
 | D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done `37e94eb` |
+| D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done |
 
 ---
 
@@ -896,6 +897,54 @@ number invents an order that the trees then split on.
 
 ---
 
+### D26. Element-wise GEMM check and a wider GEMM fuzz
+
+**In short.** The GEMM fuzz test used one config (the smallest, no swizzle,
+2 stages) on one shape that every tile divides, so masking and addressing
+code never ran. It now covers six configs on three shapes, including shapes
+with partial tiles. Doing that exposed a weakness in the correctness check
+itself: it compared whole matrices by norm, which can hide a whole wrong
+tile. The check now also bounds every element.
+
+**Why.** Raised in code review: masking and addressing bugs show up with
+swizzling, deeper pipelines, asymmetric tiles and shapes that are not tile
+multiples. None of the sweep shapes exercise the M/N masks either (all are
+multiples of 128). Then: `check_gemm` required ||C - ref|| / ||ref|| < 1%.
+In the sweep's check (256 rows x N, N up to 28672), one 16x32 output tile
+left as zeros gave 0.89% and passed. The sweep could have timed a broken
+kernel as correct, which CLAUDE.md's first rule exists to prevent.
+
+**Details.**
+- Fuzz (`tests/test_fuzz.py`): configs `m16_n32_k64_g1_w4_s2` (old one),
+  `m64_n128_k128_g8_w4_s3` (M < N, swizzle, 3 stages),
+  `m128_n64_k256_g8_w8_s3` (M > N, deep K), `m64_n32_k256_g8_w4_s4`
+  (4 stages), `m32_n256_k64_g8_w8_s3` (wide N), and the default; shapes
+  (64, 64, 512), (200, 136, 768) (M and N tails; 13 tile rows with
+  BLOCK_M = 16 gives a partial GROUP_M = 8 group) and (13, 300, 512) (M
+  below every BLOCK_M). Both formats, every input kind at least once. The
+  output is pre-filled with NaN so an unwritten tile cannot pass. All pass:
+  no masking bug found.
+- K must be a multiple of BLOCK_K by design (the K loop has no mask); a test
+  checks that the wrapper keeps refusing other K.
+- `check_gemm(c, ref, abs_rows, k)`: besides the norm, every element must
+  satisfy |C - ref| <= 2^-7 |ref| + K 2^-22 (|A| @ |B|^T). FP4 products and
+  block scales are exact in FP32, so a correct kernel's error is FP32
+  accumulation (<= K 2^-24 |A||B|) plus BF16 rounding (<= 2^-8 |ref|); the
+  bound gives 4x and 2x margin. The sweep computes |A| @ |B|^T once per
+  shape next to the reference (in place, so no extra FP64 copy of B).
+- Validation (`scripts/check_gemm_bound.py`, run before the margin change): 40 random configs
+  x 4 Llama projections (M = 128, K up to 14336) x 3 input kinds (randn,
+  ties, special) x 2 formats = 960 checks of correct kernels, 0 failures;
+  worst element at 0.80x of the 2^-8 version of the bound (BF16 rounding
+  of values just above a power of two), hence the 2x margin on that term.
+- A unit test checks that the norm check alone passes one unwritten tile in
+  a 256 x 28672 output while the element-wise bound fails it, and that a
+  single sign flip and a NaN fail.
+
+**Status.** Done.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -955,6 +1004,8 @@ number invents an order that the trees then split on.
   L2 regime boundaries); `evaluate()` on a dirty toy sweep (scattered
   failures, no universally ok config, an all-failed shape, a config ok on 2
   shapes, failed rows with stale times). No bugs found.
+- GEMM fuzz over 6 configs and ragged shapes; element-wise GEMM check after
+  finding that a whole wrong tile could pass the norm check (D26).
 
 ---
 

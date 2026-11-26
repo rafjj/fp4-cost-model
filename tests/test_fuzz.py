@@ -94,21 +94,79 @@ def test_fuzz_reference_cpu_equals_gpu(recipe):
         assert 1 - same_codes <= tol and 1 - same_scales <= tol, (i, kind, same_codes, same_scales)
 
 
+# Addressing and masking bugs show up with swizzling, deeper pipelines, asymmetric tiles and
+# shapes that are not tile multiples, so the GEMM fuzz covers all of those.
+GEMM_FUZZ_CONFIGS = [
+    "m16_n32_k64_g1_w4_s2",     # smallest tile, no swizzle, 2 stages
+    "m64_n128_k128_g8_w4_s3",   # M < N, swizzle, 3 stages
+    "m128_n64_k256_g8_w8_s3",   # M > N, deep K per iteration
+    "m64_n32_k256_g8_w4_s4",    # 4 stages
+    "m32_n256_k64_g8_w8_s3",    # very wide N
+    "m128_n128_k128_g8_w8_s3",  # the default config
+]
+GEMM_FUZZ_SHAPES = [
+    (64, 64, 512),     # tile multiples
+    (200, 136, 768),   # tails in M and N; BLOCK_M=16 gives 13 tile rows, a partial GROUP_M=8 group
+    (13, 300, 512),    # M below every BLOCK_M; N tail for every BLOCK_N
+]
+
+
 @gpu
 @pytest.mark.parametrize("fmt", ["mxfp4", "nvfp4"])
-def test_fuzz_gemm_kernel_matches_reference(fmt):
+@pytest.mark.parametrize("cfg_key", GEMM_FUZZ_CONFIGS)
+def test_fuzz_gemm_kernel_matches_reference(fmt, cfg_key):
     from fp4cost.backends import get_backend
     from fp4cost.harness.sweep import check_gemm
     from fp4cost.reference import dequantize
     b = get_backend("triton")
     recipe = Recipe(fmt, "rn", 0, "ocp")
-    cfg = b.config_space("gemm", recipe)[0]
-    m, n, k = 64, 64, 512
-    for i in range(max(10, N_SEEDS // 10)):
-        kind = KINDS[i % len(KINDS)]
-        a = quantize(make_input(m, k, input_seed({"M": m, "N": n, "K": k}, "fa", i), kind, "cuda", recipe.group), recipe)
-        bb = quantize(make_input(n, k, input_seed({"M": m, "N": n, "K": k}, "fb", i), kind, "cuda", recipe.group), recipe)
-        ref = dequantize(a).double() @ dequantize(bb).double().T
-        c, _ = b.gemm(a, bb, cfg, out=torch.empty((m, n), dtype=torch.bfloat16, device="cuda"))
-        ok, msg = check_gemm(c, ref)
-        assert ok, (i, kind, msg)
+    space = {c.key(): c for c in b.config_space("gemm", recipe)}
+    assert cfg_key in space, f"{cfg_key} is not in the {fmt} config space"
+    cfg = space[cfg_key]
+    failures = []
+    for m, n, k in GEMM_FUZZ_SHAPES:
+        shape = {"M": m, "N": n, "K": k}
+        for i in range(max(len(KINDS), N_SEEDS // 24)):     # every input kind at least once
+            kind = KINDS[i % len(KINDS)]
+            a = quantize(make_input(m, k, input_seed(shape, "fa", i), kind, "cuda", recipe.group), recipe)
+            bb = quantize(make_input(n, k, input_seed(shape, "fb", i), kind, "cuda", recipe.group), recipe)
+            da, db = dequantize(a).double(), dequantize(bb).double()
+            # poison the output so a tile the kernel never writes cannot pass by accident
+            out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda")
+            c, _ = b.gemm(a, bb, cfg, out=out)
+            ok, msg = check_gemm(c, da @ db.T, da.abs() @ db.abs().T, k)   # element-wise bound
+            if not ok:
+                failures.append(((m, n, k), i, kind, msg))
+    assert not failures, f"{len(failures)} failures, first: {failures[:3]}"
+
+
+@gpu
+def test_gemm_rejects_k_not_multiple_of_block_k():
+    # the K loop has no mask; the wrapper must refuse instead of reading past the row
+    from fp4cost.kernels.gemm import GemmConfig, gemm_triton
+    recipe = Recipe("mxfp4", "rn", 0, "ocp")
+    a = quantize(make_input(64, 320, 1, "randn", "cuda", 32), recipe)
+    with pytest.raises(AssertionError, match="multiple of BLOCK_K"):
+        gemm_triton(a, a, GemmConfig(64, 64, 256, 8, 4, 3))
+
+
+def test_check_gemm_catches_localised_errors():
+    # the norm check alone passes one unwritten tile in a wide output; the element-wise bound must not
+    from fp4cost.harness.sweep import check_gemm
+    torch.manual_seed(0)
+    k = 64                                     # the sweep checks 256 rows; gate_up has N = 28672
+    a, b = torch.randn(256, k, dtype=torch.float64), torch.randn(28672, k, dtype=torch.float64)
+    ref, absp = a @ b.T, a.abs() @ b.abs().T
+    good = ref.to(torch.bfloat16)
+    assert check_gemm(good, ref, absp, k)[0]                   # BF16 rounding of the exact result passes
+    tile = good.clone()
+    tile[:16, -32:] = 0
+    assert check_gemm(tile, ref)[0]                            # norm check alone misses it...
+    ok, msg = check_gemm(tile, ref, absp, k)
+    assert not ok and "bad_elements=" in msg                   # ...the element-wise bound does not
+    one = good.clone()
+    one[5, 7] = -one[5, 7]
+    assert not check_gemm(one, ref, absp, k)[0]                # a single sign flip
+    nan = good.clone()
+    nan[0, 0] = float("nan")
+    assert not check_gemm(nan, ref, absp, k)[0]

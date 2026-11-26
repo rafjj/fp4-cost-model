@@ -84,10 +84,34 @@ def check_quant(q, ref, x: torch.Tensor, recipe: Recipe) -> tuple[bool, str]:
     return (bias < 1e-2 and rel < 0.3), f"sr_bias={bias:.2e} sr_rel_err={rel:.3f}"
 
 
-def check_gemm(c: torch.Tensor, ref_rows: torch.Tensor) -> tuple[bool, str]:
+def check_gemm(c: torch.Tensor, ref_rows: torch.Tensor, abs_rows: torch.Tensor | None = None,
+               k: int | None = None) -> tuple[bool, str]:
+    """Compare the kernel's output rows with the FP64 reference (decision D26).
+
+    Norm check: ||C - ref|| / ||ref|| < 1%. On its own it misses localised errors (one unwritten
+    tile in a 256 x 28672 check passes), so with abs_rows = |A| @ |B|^T and K it also checks
+    every element: |C - ref| <= 2^-7 |ref| + K * 2^-22 * abs_rows. FP4 products and their block
+    scales are exact in FP32, so a correct kernel's error is FP32 accumulation (<= K * 2^-24 *
+    abs_rows) plus the final BF16 rounding (<= 2^-8 |ref|, and it gets close: 0.8x of that was
+    seen on real kernels). Both terms carry margin here (4x and 2x). A missing or misplaced
+    element is off by about its whole value, far above either term.
+    """
     got = c[: ref_rows.shape[0]].double()
-    rel = ((got - ref_rows).norm() / ref_rows.norm().clamp_min(1e-30)).item()
-    return rel < 1e-2, f"rel_err={rel:.2e}"
+    err = got - ref_rows
+    rel = (err.norm() / ref_rows.norm().clamp_min(1e-30)).item()
+    msg = f"rel_err={rel:.2e}"
+    ok = rel < 1e-2
+    if abs_rows is not None:
+        bound = 2.0 ** -7 * ref_rows.abs() + k * 2.0 ** -22 * abs_rows
+        excess = err.abs() / bound.clamp_min(1e-300)
+        bad = ~(err.abs() <= bound)                    # NaN counts as bad
+        n_bad = int(bad.sum().item())
+        msg += f", bad_elements={n_bad}, worst={excess.nan_to_num(float('inf')).max().item():.2f}x bound"
+        if n_bad:
+            r, col = (int(v) for v in bad.nonzero()[0])
+            msg += f", first at ({r}, {col})"
+        ok = ok and n_bad == 0
+    return ok, msg
 
 
 # --------------------------------------------------------------------------- #
@@ -130,7 +154,10 @@ def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev:
     b = quantize(make_input(n, k, input_seed(shape, recipe.tag() + "|b", index), kind, DEVICE, recipe.group), recipe)
     rows = min(m, check_rows)
     a_sub = type(a)(a.packed[:rows], a.scales[:rows], a.recipe, a.global_scale)
-    ref_rows = dequantize(a_sub).double() @ dequantize(b).double().T
+    da, db = dequantize(a_sub).double(), dequantize(b).double()
+    ref_rows = da @ db.T
+    abs_rows = da.abs_() @ db.abs_().T             # in place: db is ~1 GB in FP64 for gate_up
+    del da, db
     out = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
     alpha = ((1.0 / (a.global_scale.float() * b.global_scale.float())).reshape(1)
              if recipe.fmt == "nvfp4" else None)
@@ -141,7 +168,7 @@ def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev:
     def check(cfg):
         c, _ = run(cfg)
         _sync()
-        return check_gemm(c, ref_rows)
+        return check_gemm(c, ref_rows, abs_rows, k)
 
     bytes_ = gemm_bytes_moved(m, n, k, recipe.group)
     meta = {"bytes": bytes_, "flops": gemm_flops(m, n, k), "regime": features.l2_regime(bytes_, dev.l2_bytes)}

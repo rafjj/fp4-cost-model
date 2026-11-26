@@ -1120,6 +1120,54 @@ row, on 64 rows; the scale store touches 64 sectors for 64 useful bytes.
 
 ---
 
+### D31. Quick review fixes: NVML handle, SR seed, n_regs check, scripts
+
+**In short.** Six small points from code review: two fixed as proposed, one
+fixed differently, one confirmed with a test, one guarded, one left as is.
+
+**Details.**
+- **NVML handle (fixed, real bug).** `Telemetry` mapped CUDA_VISIBLE_DEVICES
+  to an NVML index with `int()`, so `CUDA_VISIBLE_DEVICES=GPU-...` (common on
+  cloud instances) raised, the exception was swallowed and telemetry went
+  off silently. Without clocks the sweep's clock checks pass every sample
+  and the clock rule has nothing to judge, so this could have voided the
+  clock rule on a rented GPU without anyone noticing. `_nvml_limits` had the
+  same problem (plain index, ignoring CUDA_VISIBLE_DEVICES). Both now use
+  `device.nvml_handle`: the UUID CUDA reports for the device (it names the
+  same GPU in CUDA and NVML), falling back to the CUDA_VISIBLE_DEVICES entry
+  (numeric -> physical index, otherwise a UUID lookup). A failure now raises
+  a RuntimeWarning. Checked on the 5060 Ti with the real UUID in
+  CUDA_VISIBLE_DEVICES: telemetry reads 2610 MHz; before, it read -1.
+- **SR seed in `Backend.quantize` (added).** `seed: int = 0`, keyword-only,
+  passed through by the Triton backend. Timing does not depend on it, but
+  without it the interface could not express stochastic rounding streams,
+  and a CUDA backend implementing SR would have no contract to follow. Test:
+  same seed gives the same codes, another seed other codes, on every backend
+  with an SR quantizer.
+- **Triton `n_regs` (confirmed, test added).** On Triton 3.9
+  `compiled.n_regs` is populated (it is not in `.metadata`) and matches the
+  driver's `CU_FUNC_ATTRIBUTE_NUM_REGS` (158, 37, 168 on three GEMM configs).
+  The backend reads it with a `-1` default, so a rename in a future Triton
+  would silently remove the register limit from the occupancy features; a
+  test now compares `kernel_info` with the driver. The quick quant CSV has no
+  `n_regs <= 0` rows.
+- **`.astype(str)` in `analyze_spread.py` (not changed).** `DataFrame.compare`
+  already treats NaN and None in the same place as equal (checked), and on
+  pandas 3 `astype(str)` keeps missing values as NA, so it would change
+  nothing. Positional alignment is safe because the clock rule only removes
+  rows: equal lengths mean the same groups in the same groupby order, and
+  unequal lengths print the robustness table anyway.
+- **`.cubin` left in /tmp by `check_native_path.sass_of` (fixed).** The
+  temporary file is removed in a `finally`.
+- **`run_spread.py --quick` (guarded).** `shapes[:3]` are Llama shapes today
+  (qkv at M = 128, 512, 1024), so the gate is computed, but only by the order
+  of `shapes.py`. An assert now fails the quick run if none of its shapes is
+  in the gate set.
+
+**Status.** Done.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -1194,6 +1242,10 @@ row, on 64 rows; the scale store touches 64 sectors for 64 useful bytes.
   `EVICT` (D29).
 - Narrow scale stores in small-BLOCK_K quantizer configs: kept, feature
   added, layout question opened (D30).
+- Quick review fixes: NVML handle via the device UUID (telemetry was silently
+  off with UUIDs in CUDA_VISIBLE_DEVICES), SR seed in the backend interface,
+  `n_regs` tested against the driver, temp cubin cleanup, `--quick` gate
+  guard (D31).
 
 ---
 

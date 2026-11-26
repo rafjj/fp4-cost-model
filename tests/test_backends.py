@@ -498,3 +498,24 @@ def test_sweep_continues_after_a_recoverable_runtime_error(tmp_path, monkeypatch
 def test_cuda_alive_on_a_healthy_context():
     from fp4cost.harness.sweep import _cuda_alive
     assert _cuda_alive()
+
+
+def test_quantize_seed_drives_stochastic_rounding(backend):
+    # Backend.quantize(seed=...): same seed, same codes; another seed, other codes
+    _need(backend, "quant")
+    rec = Recipe("mxfp4", "sr", 0, "ocp")
+    space = backend.config_space("quant", rec)
+    if not space:
+        pytest.skip(f"{backend.name} has no stochastic-rounding quantizer")
+    cfg = space[0]
+    x = torch.randn(128, 512, device="cuda", dtype=torch.bfloat16)
+
+    def run(seed):
+        q = torch.empty((128, 256), dtype=torch.uint8, device="cuda")
+        s = torch.empty((128, 512 // rec.group), dtype=torch.uint8, device="cuda")
+        out, _ = backend.quantize(x, rec, cfg, global_scale=None, out=(q, s), rot=None, seed=seed)
+        return out.packed.clone()
+
+    assert torch.equal(run(1), run(1))
+    assert not torch.equal(run(1), run(2))
+

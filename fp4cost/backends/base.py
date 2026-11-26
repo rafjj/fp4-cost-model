@@ -38,8 +38,10 @@ class Backend(ABC):
         """The knob names in as_dict(), in CSV column order (without the cfg_ prefix)."""
 
     @abstractmethod
-    def quantize(self, x, recipe, cfg, *, global_scale, out, rot):
-        """BF16 -> FP4 (+ optional fused Hadamard) into out=(packed, scales). Returns (QTensor, compiled)."""
+    def quantize(self, x, recipe, cfg, *, global_scale, out, rot, seed: int = 0):
+        """BF16 -> FP4 (+ optional fused Hadamard) into out=(packed, scales). Returns (QTensor, compiled).
+        seed: the stochastic-rounding stream (recipe.rounding == "sr"); the same seed must give the
+        same codes, a different seed different ones. Round-to-nearest ignores it."""
 
     @abstractmethod
     def gemm(self, a, b, cfg, *, out, alpha=None):

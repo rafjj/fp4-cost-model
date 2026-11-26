@@ -17,8 +17,8 @@ class TritonBackend(Backend):
         cls = GemmConfig if family == "gemm" else QuantConfig
         return list(cls.__dataclass_fields__)
 
-    def quantize(self, x, recipe, cfg, *, global_scale, out, rot):
-        return quantize_triton(x, recipe, cfg, global_scale=global_scale, out=out, rot=rot)
+    def quantize(self, x, recipe, cfg, *, global_scale, out, rot, seed=0):
+        return quantize_triton(x, recipe, cfg, global_scale=global_scale, out=out, rot=rot, seed=seed)
 
     def gemm(self, a, b, cfg, *, out, alpha=None):
         return gemm_triton(a, b, cfg, out=out, alpha=alpha)

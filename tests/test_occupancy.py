@@ -82,3 +82,27 @@ def test_gemm_kernels_match_driver(dev):
         _, k = gemm_triton(a, b, cfg)
         assert k.metadata.shared > 0
         assert features.ctas_per_sm(cfg.num_warps, k.n_regs, k.metadata.shared, dev) == _driver_occ(k, cfg.num_warps), cfg
+
+
+@gpu
+def test_triton_n_regs_matches_driver():
+    # the occupancy features read n_regs from the compiled kernel; on Triton 3.9 it is an attribute
+    # of the kernel (not of .metadata). A rename would silently give -1 and drop the register limit.
+    import cuda.bindings.driver as drv
+
+    from fp4cost.backends import get_backend
+    from fp4cost.kernels.gemm import GemmConfig
+    from fp4cost.reference import Recipe, quantize
+
+    b = get_backend("triton")
+    rec = Recipe("mxfp4", "rn", 0, "ocp")
+    a = quantize(torch.randn(256, 1024, device="cuda"), rec)
+    for cfg in [GemmConfig(16, 32, 64, 1, 4, 2), GemmConfig(128, 128, 128, 8, 8, 3)]:
+        out = torch.empty(256, 256, dtype=torch.bfloat16, device="cuda")
+        _, k = b.gemm(a, a, cfg, out=out)
+        ki = b.kernel_info(k, cfg)
+        k._init_handles()
+        err, n = drv.cuFuncGetAttribute(drv.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NUM_REGS, k.function)
+        assert err == drv.CUresult.CUDA_SUCCESS
+        assert ki.n_regs > 0 and ki.n_regs == n, (cfg, ki.n_regs, n)
+        assert ki.shared_bytes > 0 and ki.n_spills >= 0

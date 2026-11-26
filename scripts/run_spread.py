@@ -21,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from fp4cost.analysis import GATE_SET, shape_set  # noqa: E402
 from fp4cost.backends import BACKENDS, get_backend  # noqa: E402
 from fp4cost.harness.device import device_info  # noqa: E402
 from fp4cost.harness.sweep import SweepOptions, sweep  # noqa: E402
@@ -77,6 +78,9 @@ def main():
     shapes = gemm_shapes(dev.sm_count) if args.family == "gemm" else quant_shapes(dev.sm_count)
     if args.quick:
         shapes = shapes[:3]
+        # the quick run must still reach the gate: spread_table decides it on the Llama set only
+        assert any(shape_set(s["source"]) == GATE_SET for s in shapes), \
+            "--quick shapes contain no Llama shape: the gate would not be exercised"
         opts.reps, opts.max_configs = 10, 20
 
     for r in recipes:

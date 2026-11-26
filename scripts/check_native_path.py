@@ -41,15 +41,18 @@ def sass_of(compiled) -> str:
     with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as f:
         f.write(cubin)
         path = f.name
-    for tool in ("cuobjdump", "nvdisasm"):
-        try:
-            args = [tool, "-sass", path] if tool == "cuobjdump" else [tool, path]
-            out = subprocess.run(args, capture_output=True, text=True, timeout=60)
-            if out.returncode == 0:
-                return out.stdout
-        except FileNotFoundError:
-            continue
-    return ""
+    try:
+        for tool in ("cuobjdump", "nvdisasm"):
+            try:
+                args = [tool, "-sass", path] if tool == "cuobjdump" else [tool, path]
+                out = subprocess.run(args, capture_output=True, text=True, timeout=60)
+                if out.returncode == 0:
+                    return out.stdout
+            except FileNotFoundError:
+                continue
+        return ""
+    finally:
+        os.unlink(path)
 
 
 def main():

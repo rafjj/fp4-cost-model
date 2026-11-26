@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import platform
 import subprocess
+import warnings
 from dataclasses import asdict, dataclass
 
 import torch
@@ -63,6 +64,26 @@ def device_info(index: int = 0) -> DeviceInfo:
     )
 
 
+def nvml_handle(pynvml, index: int = 0):
+    """The NVML handle of CUDA device ``index``.
+
+    NVML numbers GPUs physically and ignores CUDA_VISIBLE_DEVICES, which may hold indices or
+    UUIDs (cloud instances often set CUDA_VISIBLE_DEVICES=GPU-...). The UUID that CUDA reports for
+    the device names the same GPU in both worlds, so it is tried first. The fallback maps a
+    numeric CUDA_VISIBLE_DEVICES entry to a physical index, or looks a UUID entry up directly.
+    """
+    try:
+        uuid = str(torch.cuda.get_device_properties(index).uuid)
+        return pynvml.nvmlDeviceGetHandleByUUID(uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid)
+    except Exception:
+        pass
+    visible = [v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if v.strip()]
+    entry = visible[index] if index < len(visible) else str(index)
+    if entry.isdigit():
+        return pynvml.nvmlDeviceGetHandleByIndex(int(entry))
+    return pynvml.nvmlDeviceGetHandleByUUID(entry)
+
+
 def _nvml_limits(index: int = 0) -> dict:
     """Maximum clocks and power limits from NVML (no root needed); -1 where unavailable."""
     out = {}
@@ -70,7 +91,7 @@ def _nvml_limits(index: int = 0) -> dict:
         import pynvml
 
         pynvml.nvmlInit()
-        h = pynvml.nvmlDeviceGetHandleByIndex(index)
+        h = nvml_handle(pynvml, index)
         for key, fn in [("max_sm_clock_mhz", lambda: pynvml.nvmlDeviceGetMaxClockInfo(h, pynvml.NVML_CLOCK_SM)),
                         ("max_mem_clock_mhz", lambda: pynvml.nvmlDeviceGetMaxClockInfo(h, pynvml.NVML_CLOCK_MEM)),
                         ("power_limit_w", lambda: pynvml.nvmlDeviceGetEnforcedPowerLimit(h) / 1000.0),
@@ -96,7 +117,9 @@ def _driver_version() -> str:
 
 
 class Telemetry:
-    """Thin NVML wrapper. Degrades to no-ops if pynvml is missing (e.g. CPU interpreter runs)."""
+    """Thin NVML wrapper. Degrades to no-ops if NVML is unavailable (e.g. CPU interpreter runs),
+    with a warning: without telemetry the sweep's clock checks pass every sample and the clock rule
+    has no clocks to judge."""
 
     def __init__(self, index: int = 0):
         self.ok = False
@@ -104,13 +127,12 @@ class Telemetry:
             import pynvml
 
             pynvml.nvmlInit()
-            visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-            phys = int(visible.split(",")[index]) if visible else index
             self._nv = pynvml
-            self._h = pynvml.nvmlDeviceGetHandleByIndex(phys)
+            self._h = nvml_handle(pynvml, index)
             self.ok = True
-        except Exception:
-            pass
+        except Exception as e:
+            warnings.warn(f"NVML telemetry disabled ({type(e).__name__}: {e}); clock, power and throttle "
+                          "columns will be -1 and the clock rule cannot run", RuntimeWarning, stacklevel=2)
 
     def sample(self) -> dict:
         if not self.ok:

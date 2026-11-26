@@ -52,7 +52,11 @@ def _empty_cache():
 
 class CudaContextLost(RuntimeError):
     """A kernel left the CUDA context unusable (e.g. an illegal memory access); nothing else can
-    run in this process. Rows of shapes already finished are in the CSV; restart to resume."""
+    run in this process. The crashing config's row is in the CSV; restart to resume (decision D28)."""
+
+
+# detail prefix of the row written for a config that killed the CUDA context
+CONTEXT_LOST = "CUDA context lost"
 
 
 def _cuda_alive() -> bool:
@@ -221,15 +225,22 @@ def sweep(
     if opts.max_configs and len(configs) > opts.max_configs:
         configs = rng.sample(configs, opts.max_configs)
 
-    done = _done_shapes(out_csv, fields, backend.name, family, recipe.tag())
+    done, crashed = _done_shapes(out_csv, fields, backend.name, family, recipe.tag())
     todo = [s for s in shapes if _shape_key(s) not in done]
     if done:
         print(f"resuming: {len(done)} shapes already in {out_csv}, {len(todo)} to go")
     rng.shuffle(todo)
-    ctx = dict(family=family, recipe=recipe, configs=configs, dev=dev, opts=opts, backend=backend,
+    ctx = dict(family=family, recipe=recipe, dev=dev, opts=opts, backend=backend,
                telemetry=telemetry, flusher=flusher, rng=rng, out_csv=out_csv, fields=fields)
+
+    def runnable(shape):
+        skip = crashed.get(_shape_key(shape), set())
+        if skip:
+            print(f"  {_shape_key(shape)}: skipping {len(skip)} config(s) that lost the CUDA context: {sorted(skip)}")
+        return [c for c in configs if c.key() not in skip]
+
     for si, shape in enumerate(todo):
-        _measure_shape(shape, attempt=1, label=f"{si + 1}/{len(todo)}", **ctx)
+        _measure_shape(shape, attempt=1, label=f"{si + 1}/{len(todo)}", configs=runnable(shape), **ctx)
 
     # ---- clock rule: re-time, once, every shape of this run that it rejects
     retime = _shapes_to_retime(out_csv, backend.name, family, recipe.tag(), dev.name, shapes)
@@ -237,7 +248,7 @@ def sweep(
         print(f"re-timing {len(retime)} shape(s) rejected by the clock rule")
     for si, (shape, why) in enumerate(retime):
         print(f"  {_shape_key(shape)}: {why}")
-        _measure_shape(shape, attempt=2, label=f"retime {si + 1}/{len(retime)}", **ctx)
+        _measure_shape(shape, attempt=2, label=f"retime {si + 1}/{len(retime)}", configs=runnable(shape), **ctx)
 
 
 def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts, backend, telemetry, flusher,
@@ -284,9 +295,15 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                 if kind == "runtime_error":
                     traceback.print_exc(limit=1)
                     if not _cuda_alive():
+                        # record only the crash: configs that have not run get no row, so a restart
+                        # runs them, and skips this one (decision D28)
+                        crash = {**_row_base(backend, family, recipe, shape, cfg, opts, dev, attempt),
+                                 "status": "runtime_error", "detail": f"{CONTEXT_LOST}: {detail[cfg]}",
+                                 "bytes": meta_i["bytes"], "flops": meta_i["flops"], "regime": meta_i["regime"]}
+                        _write_rows(out_csv, fields, [crash])
                         raise CudaContextLost(
                             f"[{label}] {shape}: config {cfg.key()} left the CUDA context unusable ({detail[cfg]}). "
-                            f"Rows for this shape were not written; restart the sweep to resume.") from e
+                            f"Its row is in {out_csv}; restart the sweep to run the remaining configs.") from e
         if failed_here:
             path = _save_failure(out_csv, backend.name, family, recipe, shape, index, failed_here, detail, run_i)
             print(f"[{label}] {shape}: {len(failed_here)} config(s) wrong on input {index} "
@@ -364,18 +381,31 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                        temp_max=max(t["temp_c"] for t in tl),
                        power_med=sorted(t["power_w"] for t in tl)[len(tl) // 2])
         rows.append(row)
-    write_header = not os.path.exists(out_csv)
-    with open(out_csv, "a", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
-        if write_header:
-            writer.writeheader()
-        writer.writerows(rows)
+    _write_rows(out_csv, fields, rows)
     best = min((Summary.of(samples[c]).median_us for c in legal), default=float("nan"))
     clock = f", clock min {block['clock_min']:.0f} MHz" if block["clock_min"] > 0 else ""
     print(f"[{label}] {backend.name} {family} {recipe.tag()} {shape}: "
           f"{len(legal)}/{len(configs)} legal, best {best:.1f} us{clock}, {time.time() - t0:.0f}s")
     del run
     _empty_cache()
+
+
+def _row_base(backend, family, recipe, shape, cfg, opts, dev, attempt) -> dict:
+    return {"backend": backend.name, "family": family, "recipe": recipe.tag(),
+            **{f"shape_{k}": v for k, v in shape.items()},
+            "config": cfg.key(), **{f"cfg_{k}": v for k, v in cfg.as_dict().items()},
+            "l2_mode": opts.l2, "gpu": dev.name, "capability": dev.capability, "sm_count": dev.sm_count,
+            "attempt": attempt, "clock_locked_mhz": opts.clock_locked_mhz, "sm_clock_max_mhz": dev.max_sm_clock_mhz,
+            "power_limit_w": dev.power_limit_w}
+
+
+def _write_rows(out_csv: str, fields: list[str], rows: list[dict]):
+    write_header = not os.path.exists(out_csv)
+    with open(out_csv, "a", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+        if write_header:
+            writer.writeheader()
+        writer.writerows(rows)
 
 
 def _warm_up(run, legal, flusher, telemetry, opts, max_clock) -> dict:
@@ -460,10 +490,13 @@ def _shape_key(shape: dict) -> tuple:
     return tuple(int(shape[k]) for k in ("M", "N", "K") if k in shape)
 
 
-def _done_shapes(out_csv: str, fields: list[str], backend: str, family: str, recipe_tag: str) -> set:
+def _done_shapes(out_csv: str, fields: list[str], backend: str, family: str, recipe_tag: str) -> tuple[set, dict]:
+    """(done, crashed). A shape is done once it has any row that is not a context-lost crash
+    row. crashed maps each shape key to the configs that killed the CUDA context on it: they
+    are never run again on that shape, and shapes with only crash rows are resumed without them."""
     if not os.path.exists(out_csv):
-        return set()
-    done = set()
+        return set(), {}
+    done, crashed = set(), {}
     with open(out_csv) as f:
         reader = csv.DictReader(f)
         if reader.fieldnames and reader.fieldnames != fields:
@@ -471,8 +504,12 @@ def _done_shapes(out_csv: str, fields: list[str], backend: str, family: str, rec
                              f"misalign columns. Write to a new file.")
         for r in reader:
             if r["backend"] == backend and r["family"] == family and r["recipe"] == recipe_tag:
-                done.add(tuple(int(r[f"shape_{k}"]) for k in ("M", "N", "K") if f"shape_{k}" in r))
-    return done
+                key = tuple(int(r[f"shape_{k}"]) for k in ("M", "N", "K") if f"shape_{k}" in r)
+                if r["detail"].startswith(CONTEXT_LOST):
+                    crashed.setdefault(key, set()).add(r["config"])
+                else:
+                    done.add(key)
+    return done, crashed
 
 
 _COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode", "bytes", "flops", "regime",

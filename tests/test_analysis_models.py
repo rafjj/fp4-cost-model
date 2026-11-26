@@ -500,3 +500,24 @@ def test_wave_model_pooled_fallback_for_rare_configs():
     assert len(rare) >= 1 and not (set(rare) & set(m.coef))               # fewer than 3 shapes: no own fit
     p = m.predict(ok[ok["config"].isin(rare)])
     assert np.isfinite(p).all()
+
+
+def test_clock_rule_ignores_crash_rows():
+    """A crash row (no clock data, D28) must not stand in for its shape's clock block, nor hide the
+    shape's timed attempt."""
+    from fp4cost.analysis import clock_filter
+    base = {"backend": "triton", "family": "gemm", "recipe": "mxfp4-rn", "gpu": "g", "shape_M": 128,
+            "shape_N": 1024, "shape_K": 4096, "sm_clock_max_mhz": 3000}
+    crash = {**base, "config": "c", "status": "runtime_error", "detail": "CUDA context lost: x", "attempt": 1,
+             "block_throttle": np.nan, "block_clock_min": np.nan, "block_clock_med": np.nan}
+    hot = {**base, "status": "ok", "detail": "", "attempt": 1, "block_throttle": 0x40,
+           "block_clock_min": 2300, "block_clock_med": 2400}
+    other = {**base, "shape_M": 256, "config": "a", "status": "ok", "detail": "", "attempt": 1, "block_throttle": 0,
+             "block_clock_min": 2700, "block_clock_med": 2700}
+    df = pd.DataFrame([crash, {**hot, "config": "a"}, {**hot, "config": "b"}, other])
+    f = clock_filter(df)
+    assert not f.loc[f["shape_M"] == 128, "clock_valid"].any()          # throttled shape still rejected
+    assert f.loc[f["shape_M"] == 256, "clock_valid"].all()
+    # a crash during a re-time (attempt 2) does not make the attempt-1 timings disappear
+    late = pd.DataFrame([{**crash, "attempt": 2}, {**hot, "config": "a"}, {**hot, "config": "b"}, other])
+    assert set(clock_filter(late).loc[lambda d: d["shape_M"] == 128, "config"]) == {"a", "b"}

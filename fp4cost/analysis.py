@@ -146,12 +146,16 @@ def clock_filter(df: pd.DataFrame) -> pd.DataFrame:
     keys = [k for k in CLOCK_RUN_KEYS if k in df.columns]
     shape = [c for c in _SHAPE_KEY if c in df.columns and df[c].notna().any()]
     df["attempt"] = df["attempt"].fillna(1)
-    last = df.groupby(keys + shape, dropna=False)["attempt"].transform("max")
+    # rows without clock data (a config that killed the CUDA context, D28) never decide a
+    # shape's latest attempt or stand in for its clock block
+    grp = df.assign(_timed_attempt=df["attempt"].where(df["block_throttle"].notna())).groupby(keys + shape, dropna=False)
+    last = grp["_timed_attempt"].transform("max").fillna(grp["attempt"].transform("max"))
     df = df[df["attempt"] == last].copy()
     df["clock_valid"], df["clock_note"] = True, ""
     locked = df["clock_locked_mhz"] if "clock_locked_mhz" in df.columns else None
     for _, g in df.groupby(keys, dropna=False):
-        blocks = g.drop_duplicates(shape)
+        # one row per shape, preferring a timed one
+        blocks = g.sort_values("block_throttle", na_position="last", kind="stable").drop_duplicates(shape)
         ref = clock_reference(blocks["block_clock_med"], None if locked is None else blocks["clock_locked_mhz"])
         for idx, b in blocks.iterrows():
             if pd.isna(b["block_throttle"]):

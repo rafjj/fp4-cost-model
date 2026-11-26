@@ -54,7 +54,8 @@ exists, and every change is recorded here.
 | D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done `a3bfcca` |
 | D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done `37e94eb` |
 | D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done `d1ae6d8` |
-| D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done |
+| D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done `26f310c` |
+| D28 | 2026-11-26 | A config that kills the CUDA context gets a crash row; restart runs the rest of the shape and never that config | done |
 
 ---
 
@@ -983,10 +984,43 @@ test.
   died with a traceback. Now, after any runtime error, `_cuda_alive()`
   checks the context; if it is dead the sweep raises `CudaContextLost`
   naming the config and shape. Finished shapes are already in the CSV.
-- Open: on restart, the sweep resumes at the shape that crashed and runs the
-  same config again, so it would crash again. Options: skip configs listed in
-  a crash file, or write the shape's rows with the crashing config as
-  `runtime_error` before stopping.
+- On restart the sweep would have run the crashing config again; resolved by
+  D28.
+
+**Status.** Done, `26f310c`.
+
+---
+
+### D28. Resuming after a config kills the CUDA context
+
+**In short.** When a config breaks the GPU context, the sweep writes one row
+for that config (status `runtime_error`, detail starting `CUDA context lost`)
+and stops. On restart it finishes the shape without that config. The CSV
+stays the only record: one row per (shape, config), and no rows for configs
+that have not run yet.
+
+**Why.** After D27 the sweep stopped cleanly but recorded nothing, so a
+restart ran the same shape and the same config and crashed again. Chosen by
+the user over a separate crash file: a single source of truth, and no
+placeholder rows for configs that were never tested.
+
+**Details.**
+- `CONTEXT_LOST` in `harness/sweep.py` is the detail prefix that marks crash
+  rows. The row has the shape, config, device and attempt columns; timing
+  and clock columns are empty.
+- `_done_shapes` returns `(done, crashed)`: a shape is done once it has any
+  row that is not a crash row; `crashed` lists, per shape, the configs that
+  killed the context. They are skipped on that shape in both the first pass
+  and the clock-rule re-time. If another config crashes on restart, it gets
+  its own crash row, so every restart makes progress.
+- Crash rows have no clock data, and the clock rule judged each shape by its
+  first row, so a crash row written before the shape's timed rows would have
+  let a throttled shape through. `clock_filter` now prefers timed rows as the
+  shape's clock block, and only timed rows decide the shape's latest attempt
+  (a crash during a re-time cannot hide the first attempt's timings).
+- Tests: crash, then restart (remaining configs run, the crashing one is not
+  retried, one row per config), two crashing configs over three runs, and
+  the clock rule with crash rows in both positions.
 
 **Status.** Done.
 
@@ -1055,14 +1089,13 @@ test.
   finding that a whole wrong tile could pass the norm check (D26).
 - Strided/misaligned views tested, strided columns refused; sweep failure
   handling tested; lost CUDA context stops the sweep (D27).
+- Crash rows for configs that kill the CUDA context; restart resumes the
+  shape without them (D28).
 
 ---
 
 ## Open questions
 
-- **Resuming after a lost CUDA context.** A config that kills the context is
-  run again on restart (D27). Skip it via a crash file, or record it before
-  stopping?
 - **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
   CUDA timing data.
 - **Day-to-day reproducibility.** The reps study measured noise within one

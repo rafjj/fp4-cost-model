@@ -354,10 +354,50 @@ def test_sweep_stops_cleanly_when_cuda_context_is_lost(tmp_path, monkeypatch):
     b = _raising_backend(cfgs[1:2], [RuntimeError("CUDA error: an illegal memory access was encountered")])
     monkeypatch.setattr(S, "_cuda_alive", lambda: False)                  # simulate the dead context
     out = tmp_path / "t.csv"
+    shape = {"M": 128, "K": 256, "source": "llama8b_test"}
+    opts = S.SweepOptions(reps=4, warmup=1, warmup_min_s=0)
     with pytest.raises(S.CudaContextLost, match=cfgs[1].key()):
-        S.sweep("quant", MX, [{"M": 128, "K": 256, "source": "llama8b_test"}], cfgs, device_info(), str(out),
-                S.SweepOptions(reps=4, warmup=1), backend=b)
-    assert not out.exists() or len(pd.read_csv(out)) == 0                 # no half-written shape
+        S.sweep("quant", MX, [shape], cfgs, device_info(), str(out), opts, backend=b)
+    df = pd.read_csv(out)
+    # only the crash is recorded: configs that never ran get no row (decision D28)
+    assert list(df["config"]) == [cfgs[1].key()]
+    assert df["status"].iloc[0] == "runtime_error" and df["detail"].iloc[0].startswith(S.CONTEXT_LOST)
+
+    # restart (healthy context): the remaining configs run, the crashing one is not retried
+    monkeypatch.setattr(S, "_cuda_alive", lambda: True)
+    S.sweep("quant", MX, [shape], cfgs, device_info(), str(out), opts, backend=get_backend("triton"))
+    df = pd.read_csv(out).set_index("config")
+    assert sorted(df.index) == sorted(c.key() for c in cfgs) and df.index.is_unique   # one row per config
+    assert df.loc[cfgs[1].key(), "detail"].startswith(S.CONTEXT_LOST)
+    assert (df.drop(index=cfgs[1].key())["status"] == "ok").all()
+
+    # a third call finds the shape done
+    S.sweep("quant", MX, [shape], cfgs, device_info(), str(out), opts, backend=get_backend("triton"))
+    assert len(pd.read_csv(out)) == 3
+
+
+@gpu
+def test_sweep_resumes_past_two_crashing_configs(tmp_path, monkeypatch):
+    from fp4cost.harness import sweep as S
+    from fp4cost.harness.device import device_info
+    cfgs = [c for c in get_backend("triton").config_space("quant", MX) if c.BLOCK_M <= 64][:3]
+    shape = {"M": 128, "K": 256, "source": "llama8b_test"}
+    opts = S.SweepOptions(reps=4, warmup=1, warmup_min_s=0)
+    out = str(tmp_path / "t.csv")
+    alive = {"v": False}
+    monkeypatch.setattr(S, "_cuda_alive", lambda: alive["v"])
+    boom = RuntimeError("CUDA error: an illegal memory access was encountered")
+    # every config but the first would crash; each run records one crash and stops
+    b = _raising_backend(cfgs[1:], [boom, boom])
+    for _ in range(2):
+        with pytest.raises(S.CudaContextLost):
+            S.sweep("quant", MX, [shape], cfgs, device_info(), out, opts, backend=b)
+    alive["v"] = True
+    S.sweep("quant", MX, [shape], cfgs, device_info(), out, opts, backend=b)
+    df = pd.read_csv(out).set_index("config")
+    assert df.index.is_unique and len(df) == 3
+    assert df.loc[cfgs[0].key(), "status"] == "ok"
+    assert all(df.loc[c.key(), "detail"].startswith(S.CONTEXT_LOST) for c in cfgs[1:])
 
 
 @gpu

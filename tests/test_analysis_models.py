@@ -413,3 +413,90 @@ def test_gbdt_uses_a_categorical_knob():
     df["median_us"] = df["cfg_schedule"].map(effect) * 10
     pred = np.exp(GBDT(False).fit(df).predict(df))
     assert np.allclose(pred, df["median_us"], rtol=0.02)
+
+
+def _dirty_sweep(seed=4):
+    """Toy sweep with the mess real sweeps have: scattered failures (compile errors, wrong results),
+    no config ok on every shape, one config ok on only 2 shapes, one shape where everything failed,
+    and a fast config x that fails on exactly one shape."""
+    rng = np.random.default_rng(seed)
+    df = synthetic_gemm_sweep(n_configs=12, seed=seed).reset_index(drop=True)
+    sid = df[["shape_M", "shape_N", "shape_K"]].astype(str).agg("x".join, axis=1)
+    shapes, cfgs = sid.unique(), df["config"].unique()
+    x, rare = cfgs[0], cfgs[1]
+    for c in ["median_us", "median_a_us", "median_b_us"]:
+        df.loc[df["config"] == x, c] *= 0.5                                # x: the static default when legal
+    bad = pd.Series(False, index=df.index)
+    bad |= (df["config"] == x) & (sid == shapes[0])                        # x fails on one shape only
+    for i, c in enumerate(cfgs[1:]):                                       # every other config fails somewhere
+        bad |= (df["config"] == c) & (sid == shapes[1 + i % (len(shapes) - 2)])
+    others = df["config"] != x
+    bad |= others & (rng.random(len(df)) < 0.15)                           # scattered failures
+    bad |= (df["config"] == rare) & ~sid.isin(shapes[2:4])                 # rare: ok on 2 shapes only
+    bad &= ~((df["config"] == x) & (sid != shapes[0]))                     # keep x ok everywhere else
+    dead = shapes[-1]
+    bad |= sid == dead                                                     # everything failed here
+    df.loc[bad, "status"] = rng.choice(["compile_error", "wrong"], int(bad.sum()))
+    df.loc[bad, ["median_us", "median_a_us", "median_b_us"]] = np.nan
+    return df, sid, x, dead
+
+
+def test_dirty_sweep_has_no_universal_config():
+    from fp4cost.models import static_order
+
+    df, sid, x, dead = _dirty_sweep()
+    ok = df[df["status"] == "ok"]
+    n_ok_shapes = sid[ok.index].nunique()
+    cover = ok.groupby("config").size()
+    assert cover.max() < n_ok_shapes                                       # nothing is ok everywhere
+    order = static_order(ok)
+    assert cover[order[0]] == cover.max()                                  # most widely ok config first
+    assert set(order) == set(ok["config"])
+
+
+def test_evaluate_on_dirty_sweep():
+    df, sid, x, dead = _dirty_sweep()
+    ev, shapes = evaluate(df, budgets=(1, 4), folds=4, per_shape=True, verbose=False)
+    ok = df[df["status"] == "ok"]
+    n_ok_shapes = sid[ok.index].nunique()
+    assert dead not in set(shapes["shape"])                                # all-failed shape: nothing to evaluate
+    assert (ev["n_shapes"] == n_ok_shapes).all()                           # every other shape, once per split
+    by = ev.set_index(["split", "method", "k"])
+    for sp in ("shape", "projection"):
+        # x is legal on every training shape in the fold that holds out its one failing shape,
+        # so it is the static default there and has no pick on that shape
+        assert by.loc[(sp, "static", 1), "n_illegal"] >= 1
+        for m in ["static_fb", "random", "gbdt", "gbdt_phys", "gbdt_eff", "wave"]:
+            assert by.loc[(sp, m, 1), "n_illegal"] == 0, m
+    # every method except static always has a pick: finite regrets
+    learned = shapes[shapes["method"] != "static"]
+    assert learned["regret"].notna().all() and np.isfinite(learned["regret"]).all()
+    # share_illegal and n_illegal agree; share_within counts the illegal shapes as misses
+    st = ev[ev["method"] == "static"]
+    assert np.allclose(st["share_illegal"], st["n_illegal"] / st["n_shapes"])
+    assert (st["share_within"] <= 1 - st["share_illegal"] + 1e-12).all()
+
+
+def test_evaluate_ignores_failed_rows():
+    # a failed row with a (stale) tiny time must never be picked or become the oracle
+    df, sid, x, dead = _dirty_sweep()
+    trap = df[df["status"] != "ok"].index
+    df.loc[trap, ["median_us", "median_a_us", "median_b_us"]] = 1e-3
+    a = evaluate(df, budgets=(1, 4), folds=4, verbose=False)
+    df.loc[trap, ["median_us", "median_a_us", "median_b_us"]] = np.nan
+    b = evaluate(df, budgets=(1, 4), folds=4, verbose=False)
+    cols = ["n_shapes", "n_illegal", "regret_mean", "share_within"]
+    assert np.allclose(a[cols], b[cols], equal_nan=True)
+
+
+def test_wave_model_pooled_fallback_for_rare_configs():
+    from fp4cost.models import WaveModel
+
+    df, sid, x, dead = _dirty_sweep()
+    ok = df[df["status"] == "ok"]
+    m = WaveModel().fit(ok)
+    counts = ok.groupby("config").size()
+    rare = counts[counts < 3].index
+    assert len(rare) >= 1 and not (set(rare) & set(m.coef))               # fewer than 3 shapes: no own fit
+    p = m.predict(ok[ok["config"].isin(rare)])
+    assert np.isfinite(p).all()

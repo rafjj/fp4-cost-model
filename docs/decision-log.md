@@ -52,7 +52,7 @@ exists, and every change is recorded here.
 | D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done `862791f` |
 | D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done `f963192`, `12f1ef2` |
 | D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done `a3bfcca` |
-| D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done |
+| D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done `37e94eb` |
 
 ---
 
@@ -892,7 +892,7 @@ number invents an order that the trees then split on.
 - On the current knobs the evaluation is identical to before (checked on
   the toy sweep: same regret, share and tau for every method).
 
-**Status.** Done.
+**Status.** Done, `37e94eb`.
 
 ---
 
@@ -950,6 +950,11 @@ number invents an order that the trees then split on.
   right under it (D23).
 - Wave model fit on relative error instead of linear time (D24).
 - GBDT knob features encoded by type; categorical knobs supported (D25).
+- Tests added from code review: `tests/test_features.py` (which occupancy
+  limit binds, wave features at exact multiples and one CTA over, roofline,
+  L2 regime boundaries); `evaluate()` on a dirty toy sweep (scattered
+  failures, no universally ok config, an all-failed shape, a config ok on 2
+  shapes, failed rows with stale times). No bugs found.
 
 ---
 

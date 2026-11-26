@@ -34,7 +34,7 @@ fp4cost/
   shapes.py           Llama-3-8B shapes + wave-boundary shapes for 36 SMs
   features.py         G, occupancy, waves, tail utilisation, roofline, L2 regime
   analysis.py         RQ1: oracle vs best static config, the gating rule, legality map
-  models.py           RQ2: static / random / GBDT / GBDT+physics / wave model, leave-shapes-out
+  models.py           RQ2: static / random / GBDT / GBDT+physics / wave model, held-out shapes
   report.py           HTML monitor: gate, spread, legality, noise, telemetry charts
   synthetic.py        toy wave-structured simulator, only for developing analysis code
 scripts/
@@ -206,9 +206,12 @@ top-k, measurements to within 5% of the oracle, Kendall tau, decision latency
 (us per shape); per-shape Triton autotuning reported as cost in GPU-seconds.
 
 
-`fp4cost.models.evaluate(df)` runs leave-shapes-out cross-validation and
+`fp4cost.models.evaluate(df)` runs cross-validation over held-out shapes and
 reports regret at budget k, the share of shapes within `RQ2_REGRET` of the
-oracle (`share_within`), and Kendall tau for each method. Try it now on toy data:
+oracle (`share_within`), and Kendall tau for each method. It runs two splits
+and prints both tables (decision D23): GroupKFold over (M, N, K) shapes, which
+decides the RQ2 verdict (`RQ2_SPLIT`), and right under it leave-one-(N, K)-out,
+a robustness check for layers never seen that does not affect the verdict. Try it now on toy data:
 
 ```python
 from fp4cost.synthetic import synthetic_gemm_sweep

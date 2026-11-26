@@ -50,6 +50,7 @@ exists, and every change is recorded here.
 | D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `27feeba`, `f825b2b` |
 | D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done `6a74476` |
 | D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done `862791f` |
+| D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done |
 
 ---
 
@@ -765,6 +766,58 @@ configs.
 
 ---
 
+### D23. Which held-out shapes decide RQ2
+
+**In short.** RQ2's verdict is computed with cross-validation over whole
+shapes (M, N, K), as before. Every evaluation now also runs a harder split
+that holds out a whole layer (all M of one N, K) and prints its table right
+under the first one. That second table is a robustness check: it is always
+reported but never changes the verdict.
+
+**Why.** D5 fixed the RQ2 thresholds but not what "held-out shape" means.
+Raised in code review: the Llama projections share N and K across six M
+values, so with a split by shape the model usually trained on the same layer
+at a neighbouring M, which is easy interpolation for trees. Both questions are
+legitimate. In deployment N and K come from the weights and are known ahead of
+time while M varies at run time, so "new batch size for a known layer" is the
+realistic case, and the shape split also covers the wave-boundary shapes as
+new shapes. "A layer never seen" is the harder claim and says how far the
+models generalise. Chosen by the user before any week-5 data: the shape split
+decides, the projection split is reported.
+
+**Details.**
+- `analysis.RQ2_SPLIT = "shape"`, `RQ2_ROBUSTNESS_SPLIT = "projection"`, next
+  to the other RQ2 constants.
+- `models.cv_groups`: `"shape"` groups by (M, N, K) and uses GroupKFold with
+  `folds` (5); `"projection"` groups by (N, K) (by K for the quantizers) and
+  leaves one group out at a time, which is GroupKFold with one fold per
+  group. That keeps each Llama projection alone in its fold instead of
+  pairing two of them. Wave-boundary shapes with the same (N, K) as a Llama
+  projection are held out with it.
+- `evaluate()` runs both splits and returns one table with `split` and `role`
+  (`primary` first, then `robustness`), and prints both (`verbose=True`).
+  `per_shape=True` returns per-shape records with split and CV group, for a
+  per-projection breakdown. A robustness split with fewer than 2 groups is
+  skipped with a note.
+- `rq2_verdict` uses only the `RQ2_SPLIT` rows, refuses output without them,
+  and adds `best_share_within_projection` as a reference column.
+- What to expect from the projection split on our shapes: `o_proj` and `qkv`
+  are only new combinations (N = 4096 and K = 4096 appear elsewhere), but
+  `gate_up` (N = 28672, 4.7x any other N) and `down` (K = 14336, beyond every
+  other K) are extrapolation, where trees do worst (D20). Read it per
+  projection, not only as an average. For the quantizers, whose shapes have
+  only two K values, the projection split degenerates to 2 folds; there a
+  split by size (train small M, test large M) is the meaningful hard test,
+  not yet built.
+- Toy data (3 seeds, k = 1, mean regret, shape vs projection split):
+  gbdt_eff 2.4% vs 4.5%, gbdt_phys 4.1% vs 5.8%, gbdt 5.9% vs 5.8%. Per
+  projection, gbdt_phys reached 17% on `gate_up` and 12% on `down`.
+
+**Status.** Done. Split option in `f963192`; both splits, verdict rule and
+printing in the commit that adds this entry.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -815,16 +868,13 @@ configs.
   `analysis.py` (D21).
 - Illegal static configs on test shapes counted separately; `static_fb`
   baseline; one static ranking for gate and RQ2 (D22).
+- RQ2 held-out shapes: shape split decides, projection split reported
+  right under it (D23).
 
 ---
 
 ## Open questions
 
-- **Which cross-validation split decides RQ2.** D5 fixed the RQ2 thresholds
-  but not what "held-out shape" means. `evaluate(split=...)` now offers
-  `"shape"` (GroupKFold over (M, N, K): mostly interpolation in M for a known
-  layer) and `"projection"` (leave one (N, K) out: a layer never seen). Raised
-  in code review on 2026-11-26. Must be fixed before the week-5 GEMM data.
 - **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
   CUDA timing data.
 - **Day-to-day reproducibility.** The reps study measured noise within one

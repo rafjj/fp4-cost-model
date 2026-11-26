@@ -1,6 +1,8 @@
 """RQ2/RQ3 starter: config selection under a measurement budget, evaluated on unseen shapes.
 
-Protocol: leave-shapes-out cross-validation. For each held-out shape, a method
+Protocol: cross-validation over held-out shapes, run for two splits (decision D23): the RQ2
+split (GroupKFold over (M, N, K) shapes), which decides the verdict, and a robustness split
+(leave one (N, K) projection out), reported under it. For each held-out shape, a method
 proposes configs in order; we "measure" the first k (look up their true time)
 and keep the fastest. Regret = chosen / oracle - 1.
 
@@ -38,7 +40,7 @@ from scipy.stats import kendalltau
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
 
-from fp4cost.analysis import RQ2_REGRET, apply_clock_rule, static_ranking
+from fp4cost.analysis import RQ2_REGRET, RQ2_ROBUSTNESS_SPLIT, RQ2_SPLIT, apply_clock_rule, static_ranking
 from fp4cost.features import device_peaks
 
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
@@ -197,12 +199,17 @@ def cv_groups(df: pd.DataFrame, split: str) -> pd.Series:
 
 
 def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: int = 0,
-             within: float = RQ2_REGRET, split: str = "shape", per_shape: bool = False):
-    """Cross-validated config selection on held-out shapes (see cv_groups for `split`: "shape"
-    uses GroupKFold with `folds`, "projection" leaves one group out at a time).
-    Returns one row per (method, k) with mean/median/p90 regret,
-    the share of held-out shapes with regret <= `within` (share_within; the threshold is kept in
-    the `within` column) and tau. noise_guarded says whether split-half medians were used.
+             within: float = RQ2_REGRET, splits=(RQ2_SPLIT, RQ2_ROBUSTNESS_SPLIT), per_shape: bool = False,
+             verbose: bool = True):
+    """Cross-validated config selection on held-out shapes, once per split in `splits`
+    (decision D23). The RQ2 split ("shape": GroupKFold over (M, N, K) with `folds`) decides the
+    verdict; the robustness split ("projection": one (N, K) held out at a time) is reported right
+    under it and never changes the verdict. See cv_groups.
+
+    Returns one table, primary split first, with one row per (split, method, k): mean/median/p90
+    regret, the share of held-out shapes with regret <= `within` (share_within; the threshold is
+    kept in the `within` column), tau, `split`, and `role` ("primary" or "robustness").
+    noise_guarded says whether split-half medians were used. verbose prints both tables.
 
     A method has no pick on a shape when none of its configs is ok there; only `static` can hit
     this, since the learned methods and random choose among the shape's ok rows. As in RQ3 (D7)
@@ -210,12 +217,47 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     shapes with a pick, and share_within counts it as a miss (over all n_shapes). static_fb is
     static with the fallback down the training ranking.
 
-    per_shape=True also returns the per-shape records (with their CV group), for breakdowns
+    per_shape=True also returns the per-shape records (with split and CV group), for breakdowns
     such as regret per held-out projection."""
     if "backend" in df.columns and df["backend"].nunique() > 1:
         raise ValueError(f"evaluate() is per backend; got {sorted(df['backend'].unique())}")
+    for sp in splits:
+        if sp not in SPLITS:
+            raise ValueError(f"split must be one of {SPLITS}, got {sp!r}")
     df = apply_clock_rule(df)
     df = df[df["status"] == "ok"].reset_index(drop=True)
+    splits = sorted(splits, key=lambda sp: sp != RQ2_SPLIT)       # primary first
+    tables, records = [], []
+    for sp in splits:
+        if sp != RQ2_SPLIT and cv_groups(df, sp).nunique() < 2:
+            if verbose:
+                print(f"Robustness check, split={sp!r}: skipped, fewer than 2 groups")
+            continue
+        out, r = _evaluate_split(df, sp, budgets, folds, seed, within)
+        role = "primary" if sp == RQ2_SPLIT else "robustness"
+        out["role"], r["role"] = role, role
+        tables.append(out)
+        records.append(r)
+    out = pd.concat(tables, ignore_index=True)
+    if verbose:
+        print(format_evaluation(out))
+    return (out, pd.concat(records, ignore_index=True)) if per_shape else out
+
+
+def format_evaluation(ev: pd.DataFrame) -> str:
+    """The evaluation as text: the RQ2 split's table, then each robustness split right under it."""
+    cols = ["method", "k", "n_shapes", "share_illegal", "regret_mean", "regret_median", "regret_p90",
+            "share_within", "tau_mean"]
+    parts = []
+    for (sp, role), t in ev.groupby(["split", "role"], sort=False):
+        head = (f"RQ2 evaluation, split={sp!r} (decides the verdict)" if role == "primary"
+                else f"Robustness check, split={sp!r} (reported only, not part of the verdict)")
+        parts.append(f"{head}; within={t['within'].iloc[0]}, noise_guarded={bool(t['noise_guarded'].iloc[0])}")
+        parts.append(t[cols].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    return "\n\n".join(parts)
+
+
+def _evaluate_split(df, split, budgets, folds, seed, within):
     guarded = _halves(df)
     sel_col, score_col = ("median_a_us", "median_b_us") if guarded else ("median_us", "median_us")
     sc = _shape_cols(df)
@@ -272,7 +314,8 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     out.insert(out.columns.get_loc("share_within"), "within", within)
     out["noise_guarded"] = guarded
     out["split"] = split
-    return (out, r) if per_shape else out
+    r["split"] = split
+    return out, r
 
 
 def measurements_to_within(df_eval: pd.DataFrame, target: float = 0.05) -> pd.Series:

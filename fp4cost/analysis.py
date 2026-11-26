@@ -42,6 +42,11 @@ GATE_P90 = 1.5
 RQ2_REGRET = 0.05
 RQ2_K = 4
 RQ2_SHARE = 0.80
+# Held-out shapes for RQ2 (decision D23): the verdict uses GroupKFold over (M, N, K) shapes,
+# i.e. new batch sizes for known layers and new shapes. Leave-one-(N, K)-out is reported
+# alongside as a robustness check and never changes the verdict.
+RQ2_SPLIT = "shape"
+RQ2_ROBUSTNESS_SPLIT = "projection"
 # RQ3: the recipe matters if the best config for one recipe is more than RQ3_SLOWDOWN
 #      slower than the oracle under another recipe on at least RQ3_SHARE of shapes.
 #      Shapes where that config is illegal under the other recipe are a separate outcome
@@ -276,15 +281,22 @@ def rq2_verdict(ev: pd.DataFrame) -> pd.DataFrame:
     """Apply the RQ2 criterion to models.evaluate() output.
 
     A method succeeds if, at some budget k <= RQ2_K, the share of held-out shapes with
-    regret <= RQ2_REGRET is at least RQ2_SHARE. evaluate() computes that share
-    (share_within) for its `within` threshold, which defaults to RQ2_REGRET.
+    regret <= RQ2_REGRET is at least RQ2_SHARE, on the RQ2_SPLIT rows. evaluate() computes that
+    share (share_within) for its `within` threshold, which defaults to RQ2_REGRET. The robustness
+    split's best share is added as a column for reference only.
     """
     if not (ev["within"] == RQ2_REGRET).all():
         raise ValueError(f"evaluate() was run with within={sorted(ev['within'].unique())}, not RQ2_REGRET={RQ2_REGRET}")
+    if "split" not in ev.columns or not (ev["split"] == RQ2_SPLIT).any():
+        raise ValueError(f"evaluate() output has no rows for the RQ2 split {RQ2_SPLIT!r}")
     ev = ev[ev["k"] <= RQ2_K]
-    best = ev.groupby("method")["share_within"].max()
+    best = ev[ev["split"] == RQ2_SPLIT].groupby("method")["share_within"].max()
     out = best.rename("best_share_within").reset_index()
     out["success"] = out["best_share_within"] >= RQ2_SHARE
+    rob = ev[ev["split"] == RQ2_ROBUSTNESS_SPLIT]
+    if len(rob):
+        # reported next to the verdict, never part of it
+        out[f"best_share_within_{RQ2_ROBUSTNESS_SPLIT}"] = out["method"].map(rob.groupby("method")["share_within"].max())
     return out
 
 

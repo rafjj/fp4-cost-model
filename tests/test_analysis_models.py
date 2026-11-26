@@ -42,7 +42,7 @@ def test_illegal_configs_are_excluded_from_static_default():
 
 def test_models_beat_random_on_toy_data():
     df = synthetic_gemm_sweep(n_configs=25, seed=1)
-    ev = evaluate(df, budgets=(4,), folds=3).set_index("method")
+    ev = evaluate(df, budgets=(4,), folds=3, splits=("shape",)).set_index("method")
     assert ev.loc["gbdt_phys", "regret_mean"] < ev.loc["random", "regret_mean"]
     assert ev.loc["wave", "regret_mean"] < ev.loc["random", "regret_mean"]
     assert ev.loc["gbdt_eff", "regret_mean"] < ev.loc["random", "regret_mean"]
@@ -112,9 +112,12 @@ def test_rq3_detects_recipe_dependent_best_config():
 
 def test_rq2_and_rq4_verdicts():
     from fp4cost.analysis import rq2_verdict, rq4_verdict
-    ev = pd.DataFrame({"method": ["m", "m", "r"], "k": [2, 8, 4], "within": 0.05, "share_within": [0.85, 0.99, 0.5]})
+    ev = pd.DataFrame({"method": ["m", "m", "r", "r"], "k": [2, 8, 4, 4], "within": 0.05,
+                       "share_within": [0.85, 0.99, 0.5, 0.95],
+                       "split": ["shape", "shape", "shape", "projection"]})
     v = rq2_verdict(ev).set_index("method")
     assert v.loc["m", "success"] and not v.loc["r", "success"]  # k=8 doesn't count, k=2 does
+    assert v.loc["r", "best_share_within_projection"] == 0.95  # reported, but does not flip the verdict
     with pytest.raises(ValueError):
         rq2_verdict(ev.assign(within=0.10))  # evaluated at a different threshold than RQ2_REGRET
     assert rq4_verdict(4, 8) and not rq4_verdict(5, 8)
@@ -124,7 +127,7 @@ def test_evaluate_share_within_follows_threshold():
     from fp4cost.models import evaluate
     from fp4cost.synthetic import synthetic_gemm_sweep
     df = synthetic_gemm_sweep()
-    loose, tight = evaluate(df, budgets=(1,), within=0.5), evaluate(df, budgets=(1,), within=0.0)
+    loose, tight = (evaluate(df, budgets=(1,), within=w, splits=("shape",)) for w in (0.5, 0.0))
     assert (loose["within"] == 0.5).all() and (loose["share_within"] >= tight["share_within"]).all()
 
 
@@ -281,11 +284,12 @@ def test_picked_regret_chooses_on_a_scores_on_b():
 
 def test_evaluate_guard_flag_and_equivalence():
     df = synthetic_gemm_sweep(n_configs=15, seed=2)
-    guarded = evaluate(df, budgets=(1, 4), folds=3)
+    guarded = evaluate(df, budgets=(1, 4), folds=3, splits=("shape",))
     assert guarded["noise_guarded"].all()
     # halves identical to the medians: guarded and unguarded give the same numbers
-    same = evaluate(df.assign(median_a_us=df["median_us"], median_b_us=df["median_us"]), budgets=(1, 4), folds=3)
-    plain = evaluate(df.drop(columns=["median_a_us", "median_b_us"]), budgets=(1, 4), folds=3)
+    same = evaluate(df.assign(median_a_us=df["median_us"], median_b_us=df["median_us"]), budgets=(1, 4), folds=3,
+                    splits=("shape",))
+    plain = evaluate(df.drop(columns=["median_a_us", "median_b_us"]), budgets=(1, 4), folds=3, splits=("shape",))
     assert not plain["noise_guarded"].any()
     cols = ["regret_mean", "regret_p90", "share_within"]
     assert np.allclose(same[cols], plain[cols], equal_nan=True)
@@ -308,7 +312,7 @@ def test_static_illegal_on_test_shape_is_counted():
         df.loc[df["config"] == x, c] *= 0.5            # x is the best config on every shape...
     sid = df[["shape_M", "shape_N", "shape_K"]].astype(str).agg("x".join, axis=1)
     df = df[~((df["config"] == x) & (sid == sid.iloc[0]))]   # ...except one shape, where it is not ok
-    ev = evaluate(df, budgets=(1,), folds=4).set_index("method")
+    ev = evaluate(df, budgets=(1,), folds=4, splits=("shape",)).set_index("method")
     # in the fold that holds out that shape, x is legal on all training shapes, so it is static
     assert ev.loc["static", "n_illegal"] == 1
     assert ev.loc["static_fb", "n_illegal"] == 0
@@ -334,10 +338,34 @@ def test_cv_groups_projection_holds_out_all_m():
 
 def test_evaluate_projection_split():
     df = synthetic_gemm_sweep(n_configs=10, seed=0)
-    ev, shapes = evaluate(df, budgets=(1,), split="projection", per_shape=True)
+    ev, shapes = evaluate(df, budgets=(1,), splits=("projection",), per_shape=True)
     assert (ev["split"] == "projection").all()
     # every shape is held out exactly once per method and budget
     n = df[["shape_M", "shape_N", "shape_K"]].drop_duplicates().shape[0]
     assert ev.set_index("method").loc["gbdt", "n_shapes"] == n
     assert shapes.groupby("method")["shape"].nunique().eq(n).all()
     assert {"group", "shape", "regret"} <= set(shapes.columns)
+
+
+def test_evaluate_runs_both_splits_and_verdict_uses_primary(capsys):
+    from fp4cost.analysis import RQ2_SPLIT, rq2_verdict
+
+    df = synthetic_gemm_sweep(n_configs=10, seed=0)
+    ev = evaluate(df, budgets=(1, 4), folds=3)
+    printed = capsys.readouterr().out
+    assert printed.index("decides the verdict") < printed.index("not part of the verdict")
+    assert list(ev["role"].unique()) == ["primary", "robustness"]          # primary rows first
+    assert set(ev.loc[ev["role"] == "primary", "split"]) == {RQ2_SPLIT}
+    v = rq2_verdict(ev).set_index("method")
+    prim = ev[(ev["split"] == RQ2_SPLIT) & (ev["k"] <= 4)].groupby("method")["share_within"].max()
+    assert np.allclose(v["best_share_within"], prim.reindex(v.index))
+    assert "best_share_within_projection" in v.columns
+    with pytest.raises(ValueError):
+        rq2_verdict(ev[ev["split"] != RQ2_SPLIT])
+
+
+def test_robustness_split_skipped_with_one_group():
+    df = synthetic_gemm_sweep(n_configs=8, seed=0)
+    one = df[(df["shape_N"] == 4096) & (df["shape_K"] == 4096)]
+    ev = evaluate(one, budgets=(1,), folds=2, verbose=False)
+    assert set(ev["split"]) == {"shape"}

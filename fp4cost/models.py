@@ -4,6 +4,16 @@ Protocol: leave-shapes-out cross-validation. For each held-out shape, a method
 proposes configs in order; we "measure" the first k (look up their true time)
 and keep the fastest. Regret = chosen / oracle - 1.
 
+Noise guard (decision D4, as in analysis.py): when the sweep recorded split-half
+medians, the pick among the k measured configs and the oracle are both made on
+half A (median_a_us) and scored on half B (median_b_us). Choosing and scoring on
+the same medians would make the oracle look lucky-fast. Regret can then be
+slightly negative (a method's pick beat the oracle's pick on half B); it is kept
+as is, since clipping it would bias regret upward. Models train on median_us:
+their training shapes never include the held-out shape, so no selection bias
+reaches the score. Kendall's tau uses median_us too, since ranking quality does
+not involve picking a winner.
+
 Methods (the plan's trimmed baseline set):
   static      best fixed config from the training shapes, 0 measurements
   random      k random legal configs
@@ -151,15 +161,32 @@ def best_static(train: pd.DataFrame) -> str:
     return np.log(cand).mean().idxmin()
 
 
+def _halves(df: pd.DataFrame) -> bool:
+    cols = {"median_a_us", "median_b_us"}
+    return cols <= set(df.columns) and df[list(cols)].notna().all().all()
+
+
+def picked_regret(t_sel: np.ndarray, t_score: np.ndarray, measured: np.ndarray) -> float:
+    """Regret of keeping the fastest of the `measured` configs (indices), chosen on t_sel and
+    scored on t_score, against the oracle chosen and scored the same way."""
+    if len(measured) == 0:
+        return np.nan
+    oracle = t_score[np.argmin(t_sel)]
+    chosen = measured[np.argmin(t_sel[measured])]
+    return t_score[chosen] / oracle - 1
+
+
 def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: int = 0,
              within: float = RQ2_REGRET) -> pd.DataFrame:
     """Leave-shapes-out evaluation. Returns one row per (method, k) with mean/median/p90 regret,
     the share of held-out shapes with regret <= `within` (share_within; the threshold is kept in
-    the `within` column) and tau."""
+    the `within` column) and tau. noise_guarded says whether split-half medians were used."""
     if "backend" in df.columns and df["backend"].nunique() > 1:
         raise ValueError(f"evaluate() is per backend; got {sorted(df['backend'].unique())}")
     df = apply_clock_rule(df)
     df = df[df["status"] == "ok"].reset_index(drop=True)
+    guarded = _halves(df)
+    sel_col, score_col = ("median_a_us", "median_b_us") if guarded else ("median_us", "median_us")
     sc = _shape_cols(df)
     shape_id = df[sc].astype(str).agg("x".join, axis=1)
     rng = np.random.default_rng(seed)
@@ -175,20 +202,20 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
 
         for sid, g in test.groupby(shape_id.iloc[test_idx].values):
             times = g["median_us"].to_numpy()
-            oracle = times.min()
-            st = g.loc[g["config"] == static, "median_us"]
-            st_time = st.iloc[0] if len(st) else np.nan
+            t_sel, t_score = g[sel_col].to_numpy(), g[score_col].to_numpy()
+            st_idx = np.flatnonzero(g["config"].to_numpy() == static)[:1]
             for k in budgets:
-                records.append({"method": "static", "k": k, "shape": sid, "regret": st_time / oracle - 1, "tau": np.nan})
+                records.append({"method": "static", "k": k, "shape": sid,
+                                "regret": picked_regret(t_sel, t_score, st_idx), "tau": np.nan})
                 pick = rng.choice(len(times), size=min(k, len(times)), replace=False)
-                records.append({"method": "random", "k": k, "shape": sid, "regret": times[pick].min() / oracle - 1,
-                                "tau": np.nan})
+                records.append({"method": "random", "k": k, "shape": sid,
+                                "regret": picked_regret(t_sel, t_score, pick), "tau": np.nan})
                 for name, p in preds.items():
                     p_g = p.loc[g.index].to_numpy()
                     top = np.argsort(p_g)[:k]
                     tau = kendalltau(p_g, times).statistic if len(times) > 2 else np.nan
                     records.append({"method": name, "k": k, "shape": sid,
-                                    "regret": times[top].min() / oracle - 1, "tau": tau})
+                                    "regret": picked_regret(t_sel, t_score, top), "tau": tau})
 
     r = pd.DataFrame(records)
     out = r.groupby(["method", "k"]).agg(
@@ -199,6 +226,7 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
         tau_mean=("tau", "mean"),
     ).reset_index()
     out.insert(out.columns.get_loc("share_within"), "within", within)
+    out["noise_guarded"] = guarded
     return out
 
 

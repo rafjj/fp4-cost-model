@@ -266,3 +266,26 @@ def test_roofline_features():
     # quantizers: no flops, so no intensity column
     q = roofline_features(df.assign(flops=0))
     assert list(q.columns) == ["log2_roofline_us"]
+
+
+def test_picked_regret_chooses_on_a_scores_on_b():
+    from fp4cost.models import picked_regret
+
+    t_a = np.array([1.0, 1.1, 1.2])   # config 0 got a lucky half A
+    t_b = np.array([1.3, 1.1, 1.2])
+    assert picked_regret(t_a, t_b, np.array([0])) == 0.0                     # the oracle's own pick
+    assert np.isclose(picked_regret(t_a, t_b, np.array([1, 2])), 1.1 / 1.3 - 1)  # negative: kept, not clipped
+    assert np.isclose(picked_regret(t_a, t_a, np.array([1, 2])), 0.1)          # unguarded would say 10%
+    assert np.isnan(picked_regret(t_a, t_b, np.array([], dtype=int)))
+
+
+def test_evaluate_guard_flag_and_equivalence():
+    df = synthetic_gemm_sweep(n_configs=15, seed=2)
+    guarded = evaluate(df, budgets=(1, 4), folds=3)
+    assert guarded["noise_guarded"].all()
+    # halves identical to the medians: guarded and unguarded give the same numbers
+    same = evaluate(df.assign(median_a_us=df["median_us"], median_b_us=df["median_us"]), budgets=(1, 4), folds=3)
+    plain = evaluate(df.drop(columns=["median_a_us", "median_b_us"]), budgets=(1, 4), folds=3)
+    assert not plain["noise_guarded"].any()
+    cols = ["regret_mean", "regret_p90", "share_within"]
+    assert np.allclose(same[cols], plain[cols], equal_nan=True)

@@ -45,7 +45,9 @@ def synthetic_gemm_sweep(n_configs: int = 60, seed: int = 0, noise: float = 0.03
                 "family": "gemm", "recipe": "mxfp4-rn", "shape_M": m, "shape_N": n, "shape_K": k,
                 "shape_source": shape["source"], "config": c.key(),
                 **{f"cfg_{kk}": v for kk, v in c.as_dict().items()},
-                "status": "ok", "median_us": t, "iqr_us": t * noise, "bytes": b, "flops": gemm_flops(m, n, k),
+                "status": "ok", "median_us": t, "iqr_us": t * noise,
+                # split-half medians (decision D4): each half carries its own noise around t
+                "median_a_us": t * math.exp(rng.normal(0, noise)), "median_b_us": t * math.exp(rng.normal(0, noise)), "bytes": b, "flops": gemm_flops(m, n, k),
                 "regime": features.l2_regime(b, dev["l2_bytes"]), "n_regs": 128, "shared_bytes": 0,
                 "gpu": "toy", "sm_count": dev["sm_count"], **wf,
             })

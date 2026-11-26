@@ -47,7 +47,8 @@ exists, and every change is recorded here.
 | D17 | 2026-11-24 | Time kernels with CUPTI kernel durations instead of CUDA events | done `600394e` |
 | D18 | 2026-11-24 | Keep 30 repetitions per config; the split-half noise guard is enough | done |
 | D19 | 2026-11-26 | Occupancy follows the CUDA occupancy calculator, checked against the driver; sm_12x caps at 24 CTAs/SM | done `e99d12e` |
-| D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `27feeba`, this commit |
+| D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `27feeba`, `f825b2b` |
+| D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done |
 
 ---
 
@@ -677,8 +678,47 @@ narrow range across sizes.
   watching on real data; an extrapolation split may deserve a place in the
   RQ2 report.
 
-**Status.** Done: features in `27feeba`; `gbdt_eff` in the commit that adds
-this entry.
+**Status.** Done: features in `27feeba`; `gbdt_eff` in `f825b2b`. The table
+above predates D21 (no split-half guard in `evaluate()`).
+
+---
+
+### D21. The RQ2 evaluation uses the split-half guard
+
+**In short.** `models.evaluate()` now follows D4 like the rest of the
+analysis: the best config for a shape, and each method's pick among the
+configs it measured, are chosen on one half of the samples and scored on the
+other half.
+
+**Why.** Raised in code review. `analysis.py` (gate, RQ3) used the halves, but
+`evaluate()` chose the oracle and computed regret on the same `median_us`, so
+the two parts of the analysis were inconsistent, and RQ2's regret carried the
+oracle's winner's curse. D18 measured that bias at 0.26% for 30 reps, small
+next to the 5% threshold, but consistency is the point: every number that
+compares a chosen config with the oracle is computed the same way.
+
+**Details.**
+- `picked_regret(t_sel, t_score, measured)`: keep the fastest measured config
+  by half A, read its time on half B, divide by the half-B time of the config
+  that is fastest on half A. Used by every method, static and random included.
+  Without halves in the data it falls back to `median_us` for both, and
+  `evaluate()` reports `noise_guarded` either way, as `spread_table` does.
+- Regret can come out slightly negative (a method's pick beats the oracle's
+  on half B). It is kept: clipping at 0 would bias regret upward.
+- The guard also charges each method for its own measurement noise: with
+  k > 1, a lucky half A can make it keep a config that is slower on half B.
+  That cost is real for an autotuner and belongs in the score.
+- Unchanged: models train on `median_us` (training shapes never include the
+  held-out shape, so no selection bias reaches the score); Kendall's tau uses
+  `median_us` (no winner is picked).
+- The synthetic sweep now writes split-half medians (3% noise per half, about
+  2-3x the real per-half noise). Over 3 seeds, guarded vs naive mean regret
+  at k=1: gbdt 5.9% vs 7.5%, gbdt_phys 4.1% vs 6.1%, gbdt_eff 2.4% vs 4.3%,
+  static 4.5% vs 6.5%. share_within moves both ways (up at k=1, down at k=4
+  for most methods). The extra noise draws also changed the toy data, so
+  these numbers are not directly comparable with D20's table.
+
+**Status.** Done.
 
 ---
 
@@ -728,6 +768,8 @@ this entry.
   CTA cap for sm_120 (D19).
 - Code review of `models.py`: roofline and intensity features for
   `gbdt_phys`, and the `gbdt_eff` variant (D20).
+- `models.evaluate()` now uses the split-half guard, consistent with
+  `analysis.py` (D21).
 
 ---
 

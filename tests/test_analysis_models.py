@@ -239,3 +239,20 @@ def test_clock_rule_ignores_unknown_clocks_and_old_data():
     assert clock_filter(pd.DataFrame([_row(128, "a", 10.0)]))["clock_valid"].all()  # no clock columns
     rows = [_clk(128, throttle=-1, cmin=-1, cmed=-1)]  # NVML unavailable
     assert clock_filter(pd.DataFrame(rows))["clock_valid"].all()
+
+
+def test_roofline_features():
+    import numpy as np
+    import pandas as pd
+
+    from fp4cost.models import roofline_features
+
+    # ridge on the 5060 Ti: 380e12 / 448e9 ~ 848 flop/byte
+    df = pd.DataFrame({"gpu": ["NVIDIA GeForce RTX 5060 Ti"] * 2, "bytes": [1e6, 1e6], "flops": [1e8, 1e10]})
+    f = roofline_features(df)
+    assert f["log2_ai_over_ridge"].iloc[0] < 0 < f["log2_ai_over_ridge"].iloc[1]   # memory- vs compute-bound
+    assert np.isclose(2 ** f["log2_roofline_us"].iloc[0], 1e6 / 448e3)               # bandwidth term
+    assert np.isclose(2 ** f["log2_roofline_us"].iloc[1], 1e10 / 380e6)              # compute term
+    # quantizers: no flops, so no intensity column
+    q = roofline_features(df.assign(flops=0))
+    assert list(q.columns) == ["log2_roofline_us"]

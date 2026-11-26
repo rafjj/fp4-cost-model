@@ -26,6 +26,7 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold
 
 from fp4cost.analysis import RQ2_REGRET, apply_clock_rule
+from fp4cost.features import device_peaks
 
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 
@@ -53,7 +54,31 @@ def physics_features(df: pd.DataFrame) -> pd.DataFrame:
             f[c] = df[c].astype(float)
     if "bytes" in df and "G" in df:
         f["log2_bytes_per_cta"] = np.log2((df["bytes"] / df["G"].clip(lower=1)).clip(lower=1))
+    if "bytes" in df and "flops" in df:
+        # Trees split one feature at a time, so ratios and maxima of existing columns are new
+        # information for them, unlike monotone rescalings of a single column.
+        f = f.join(roofline_features(df))
     return f
+
+
+def roofline_features(df: pd.DataFrame) -> pd.DataFrame:
+    """log2 of the roofline time and of arithmetic intensity relative to the ridge point.
+
+    intensity / ridge is dimensionless (< 1 memory bound, > 1 compute bound), so it means the same
+    thing on any GPU. Both are shape-level: they say which regime a shape is in, and the trees use
+    that through interactions with the config columns. Memory-only kernels (flops == 0) get just
+    the roofline time, which is then bytes / bandwidth.
+    """
+    gpu = df["gpu"] if "gpu" in df else pd.Series("", index=df.index)
+    peaks = pd.DataFrame([device_peaks(g) for g in gpu], index=df.index)
+    b = df["bytes"].astype(float).clip(lower=1)
+    fl = df["flops"].astype(float)
+    t = np.maximum(b / (peaks["dram_gbps"] * 1e3), fl / (peaks["fp4_tflops"] * 1e6))
+    out = pd.DataFrame({"log2_roofline_us": np.log2(t.clip(lower=1e-6))}, index=df.index)
+    if (fl > 0).any():
+        ridge = peaks["fp4_tflops"] * 1e3 / peaks["dram_gbps"]          # flop per byte
+        out["log2_ai_over_ridge"] = np.log2((fl / b).clip(lower=1e-6) / ridge)
+    return out
 
 
 class GBDT:

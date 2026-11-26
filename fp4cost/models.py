@@ -128,9 +128,17 @@ class GBDT:
 
 
 def rel_lstsq(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """Least squares on relative error: minimises sum(((x @ c - y) / y)^2), i.e. each row scaled
-    by 1/y (weighted least squares with weights 1/y^2). Latencies span ~1000x across shapes; plain
-    least squares would fit the largest shapes and ignore the small ones, while regret is a ratio.
+    """Least squares on relative error: minimises sum(((x @ c - y) / y)^2). Latencies span ~1000x
+    across shapes; plain least squares would fit the largest shapes and ignore the small ones,
+    while regret is a ratio.
+
+    The same fit elsewhere depends on whether a library weights squared or plain residuals:
+      rescale rows by hand (here)                      x / y[:, None] and y / y, then lstsq
+      weights on squared residuals                     1 / y**2
+        (sklearn sample_weight with squared loss, statsmodels WLS weights)
+      weights on plain residuals                       1 / y
+        (np.polyfit w, scipy.optimize.least_squares residual scaling)
+      per-point standard deviation                     sigma = y   (scipy.optimize.curve_fit)
     """
     w = 1.0 / y
     return np.linalg.lstsq(x * w[:, None], y * w, rcond=None)[0]

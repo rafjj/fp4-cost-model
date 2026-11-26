@@ -36,7 +36,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import kendalltau
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.model_selection import GroupKFold
+from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
 
 from fp4cost.analysis import RQ2_REGRET, apply_clock_rule, static_ranking
 from fp4cost.features import device_peaks
@@ -175,9 +175,32 @@ def picked_regret(t_sel: np.ndarray, t_score: np.ndarray, measured: np.ndarray) 
     return t_score[chosen] / oracle - 1
 
 
+SPLITS = ("shape", "projection")
+
+
+def cv_groups(df: pd.DataFrame, split: str) -> pd.Series:
+    """Group label per row for cross-validation.
+
+    shape:      one group per (M, N, K). A held-out shape usually has neighbours with the same
+                N, K and another M in training, so this mostly tests interpolation in M: a new
+                batch size for a layer the model has seen.
+    projection: one group per weight matrix, (N, K) for GEMM; every M of a projection is held
+                out together, and so are wave-boundary shapes with the same (N, K). Tests a
+                layer the model has never seen. Quantizers group by K, which leaves few groups.
+    """
+    if split == "shape":
+        return df[_shape_cols(df)].astype(str).agg("x".join, axis=1)
+    if split == "projection":
+        cols = [c for c in ("shape_N", "shape_K") if c in df.columns and df[c].notna().any()]
+        return df[cols].astype(str).agg("x".join, axis=1)
+    raise ValueError(f"split must be one of {SPLITS}, got {split!r}")
+
+
 def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: int = 0,
-             within: float = RQ2_REGRET) -> pd.DataFrame:
-    """Leave-shapes-out evaluation. Returns one row per (method, k) with mean/median/p90 regret,
+             within: float = RQ2_REGRET, split: str = "shape", per_shape: bool = False):
+    """Cross-validated config selection on held-out shapes (see cv_groups for `split`: "shape"
+    uses GroupKFold with `folds`, "projection" leaves one group out at a time).
+    Returns one row per (method, k) with mean/median/p90 regret,
     the share of held-out shapes with regret <= `within` (share_within; the threshold is kept in
     the `within` column) and tau. noise_guarded says whether split-half medians were used.
 
@@ -185,7 +208,10 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     this, since the learned methods and random choose among the shape's ok rows. As in RQ3 (D7)
     that is a separate outcome: n_illegal / share_illegal count it, the regret columns cover the
     shapes with a pick, and share_within counts it as a miss (over all n_shapes). static_fb is
-    static with the fallback down the training ranking."""
+    static with the fallback down the training ranking.
+
+    per_shape=True also returns the per-shape records (with their CV group), for breakdowns
+    such as regret per held-out projection."""
     if "backend" in df.columns and df["backend"].nunique() > 1:
         raise ValueError(f"evaluate() is per backend; got {sorted(df['backend'].unique())}")
     df = apply_clock_rule(df)
@@ -194,10 +220,12 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     sel_col, score_col = ("median_a_us", "median_b_us") if guarded else ("median_us", "median_us")
     sc = _shape_cols(df)
     shape_id = df[sc].astype(str).agg("x".join, axis=1)
+    groups = cv_groups(df, split)
+    splitter = GroupKFold(n_splits=folds) if split == "shape" else LeaveOneGroupOut()
     rng = np.random.default_rng(seed)
     records = []
 
-    for train_idx, test_idx in GroupKFold(n_splits=folds).split(df, groups=shape_id):
+    for train_idx, test_idx in splitter.split(df, groups=groups):
         train, test = df.iloc[train_idx], df.iloc[test_idx].copy()
         order = static_order(train)
         static = order[0]
@@ -230,6 +258,7 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
                                     "regret": picked_regret(t_sel, t_score, top), "tau": tau})
 
     r = pd.DataFrame(records)
+    r["group"] = r["shape"].map(dict(zip(shape_id, groups)))
     out = r.groupby(["method", "k"]).agg(
         n_shapes=("regret", "size"),
         n_illegal=("regret", lambda s: int(s.isna().sum())),
@@ -242,7 +271,8 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     out.insert(out.columns.get_loc("regret_mean"), "share_illegal", out["n_illegal"] / out["n_shapes"])
     out.insert(out.columns.get_loc("share_within"), "within", within)
     out["noise_guarded"] = guarded
-    return out
+    out["split"] = split
+    return (out, r) if per_shape else out
 
 
 def measurements_to_within(df_eval: pd.DataFrame, target: float = 0.05) -> pd.Series:

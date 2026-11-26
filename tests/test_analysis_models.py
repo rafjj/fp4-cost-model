@@ -317,3 +317,27 @@ def test_static_illegal_on_test_shape_is_counted():
         assert ev.loc[m, "n_illegal"] == 0
     # share_within counts the illegal shape as a miss; the regret columns skip it
     assert ev.loc["static", "share_within"] <= ev.loc["static_fb", "share_within"]
+
+
+def test_cv_groups_projection_holds_out_all_m():
+    from fp4cost.models import cv_groups
+
+    df = synthetic_gemm_sweep(n_configs=5, seed=0)
+    g = cv_groups(df, "projection")
+    qkv = df["shape_source"] == "llama8b_qkv"
+    assert g[qkv].nunique() == 1 and df.loc[qkv, "shape_M"].nunique() == 6     # every M of qkv together
+    assert g[qkv].iloc[0] not in set(g[df["shape_source"] == "llama8b_down"])
+    assert cv_groups(df, "shape").nunique() > g.nunique()
+    with pytest.raises(ValueError):
+        cv_groups(df, "random")
+
+
+def test_evaluate_projection_split():
+    df = synthetic_gemm_sweep(n_configs=10, seed=0)
+    ev, shapes = evaluate(df, budgets=(1,), split="projection", per_shape=True)
+    assert (ev["split"] == "projection").all()
+    # every shape is held out exactly once per method and budget
+    n = df[["shape_M", "shape_N", "shape_K"]].drop_duplicates().shape[0]
+    assert ev.set_index("method").loc["gbdt", "n_shapes"] == n
+    assert shapes.groupby("method")["shape"].nunique().eq(n).all()
+    assert {"group", "shape", "regret"} <= set(shapes.columns)

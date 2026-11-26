@@ -49,7 +49,7 @@ exists, and every change is recorded here.
 | D19 | 2026-11-26 | Occupancy follows the CUDA occupancy calculator, checked against the driver; sm_12x caps at 24 CTAs/SM | done `e99d12e` |
 | D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `27feeba`, `f825b2b` |
 | D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done `6a74476` |
-| D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done |
+| D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done `862791f` |
 
 ---
 
@@ -761,7 +761,7 @@ configs.
   on all of them, by design: a static default has to run everywhere it was
   seen.
 
-**Status.** Done.
+**Status.** Done, `862791f`.
 
 ---
 
@@ -820,6 +820,11 @@ configs.
 
 ## Open questions
 
+- **Which cross-validation split decides RQ2.** D5 fixed the RQ2 thresholds
+  but not what "held-out shape" means. `evaluate(split=...)` now offers
+  `"shape"` (GroupKFold over (M, N, K): mostly interpolation in M for a known
+  layer) and `"projection"` (leave one (N, K) out: a layer never seen). Raised
+  in code review on 2026-11-26. Must be fixed before the week-5 GEMM data.
 - **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
   CUDA timing data.
 - **Day-to-day reproducibility.** The reps study measured noise within one

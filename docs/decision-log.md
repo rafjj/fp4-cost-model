@@ -55,7 +55,7 @@ exists, and every change is recorded here.
 | D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done `37e94eb` |
 | D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done `d1ae6d8` |
 | D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done `26f310c` |
-| D28 | 2026-11-26 | A config that kills the CUDA context gets a crash row; restart runs the rest of the shape and never that config | done |
+| D28 | 2026-11-26 | A config that kills the CUDA context gets a crash row; restart runs the rest of the shape and never that config | done `a5ca999` |
 
 ---
 
@@ -1022,7 +1022,7 @@ placeholder rows for configs that were never tested.
   retried, one row per config), two crashing configs over three runs, and
   the clock rule with crash rows in both positions.
 
-**Status.** Done.
+**Status.** Done, `a5ca999`.
 
 ---
 
@@ -1091,6 +1091,11 @@ placeholder rows for configs that were never tested.
   handling tested; lost CUDA context stops the sweep (D27).
 - Crash rows for configs that kill the CUDA context; restart resumes the
   shape without them (D28).
+- `tests/test_backends.py` runs its interface and sweep tests on every
+  registered backend (each on the families it implements); fault injection
+  subclasses whichever backend is under test; a new backend must declare its
+  kernels per call. Checked with a throwaway GEMM-only backend: all tests ran
+  on it, only the undeclared kernels-per-call test failed, as intended.
 
 ---
 

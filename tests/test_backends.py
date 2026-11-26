@@ -13,16 +13,73 @@ from fp4cost.reference import Recipe
 MX = Recipe("mxfp4", "rn", 0, "ocp")
 NV = Recipe("nvfp4", "rn", 0, "ocp")
 
+# Every registered backend runs the interface and sweep tests below. A new backend (CUTLASS,
+# hand-written CUDA) is picked up by registering it in fp4cost.backends.BACKENDS; families it does
+# not implement are skipped.
+BACKEND_NAMES = sorted(BACKENDS)
+SHAPES = {"quant": {"M": 128, "K": 256, "source": "llama8b_test"},
+          "had_quant": {"M": 128, "K": 256, "source": "llama8b_test"},
+          "gemm": {"M": 128, "N": 128, "K": 256, "source": "llama8b_test"}}
+# kernels each backend launches per timed call; a new backend must declare its own
+KERNELS_PER_CALL = {"triton": {"quant": 1, "gemm": 1}}
+
+
+@pytest.fixture(params=BACKEND_NAMES)
+def backend(request):
+    return get_backend(request.param)
+
+
+def _family(b, prefer=("quant", "gemm")):
+    """The first of `prefer` this backend implements: the family its sweep tests run on."""
+    return next(f for f in prefer if f in b.families)
+
+
+def _need(b, family):
+    if family not in b.families:
+        pytest.skip(f"{b.name} has no {family} kernels")
+
+
+def _small_configs(b, family, recipe, n):
+    """n cheap configs: small tiles where the backend has a BLOCK_M knob, else the first n."""
+    space = b.config_space(family, recipe)
+    small = [c for c in space if getattr(c, "BLOCK_M", 0) <= 64]
+    return (small or space)[:n]
+
+
+def _patched(b, before=None, after=None):
+    """The same backend with hooks around every launch: before(cfg) may raise; after(cfg, inputs,
+    result) may change the result. Subclasses the backend's own class, so it works for any backend."""
+    cls = type(b)
+
+    class Patched(cls):
+        def quantize(self, x, recipe, cfg, **kw):
+            if before:
+                before(cfg)
+            r = super().quantize(x, recipe, cfg, **kw)
+            return after(cfg, (x,), r) if after else r
+
+        def gemm(self, a, bb, cfg, **kw):
+            if before:
+                before(cfg)
+            r = super().gemm(a, bb, cfg, **kw)
+            return after(cfg, (a, bb), r) if after else r
+
+    Patched.__name__ = f"Patched{cls.__name__}"
+    return Patched()
+
 
 def test_registry():
-    assert "triton" in BACKENDS and get_backend("triton").name == "triton"
+    assert "triton" in BACKENDS
+    for name in BACKEND_NAMES:
+        assert get_backend(name).name == name
     with pytest.raises(ValueError):
         get_backend("nope")
 
 
 @pytest.mark.parametrize("family", ["quant", "had_quant", "gemm"])
-def test_triton_csv_fields(family):
-    b = get_backend("triton")
+def test_csv_fields(backend, family):
+    _need(backend, family)
+    b = backend
     f = csv_fields(b, family)
     assert f[0] == "backend" and len(f) == len(set(f))
     assert all(f"cfg_{k}" in f for k in b.config_fields(family))
@@ -30,8 +87,9 @@ def test_triton_csv_fields(family):
 
 
 @pytest.mark.parametrize("family,recipe", [("quant", MX), ("quant", NV), ("gemm", MX), ("gemm", NV)])
-def test_triton_config_space(family, recipe):
-    b = get_backend("triton")
+def test_config_space(backend, family, recipe):
+    _need(backend, family)
+    b = backend
     cfgs = b.config_space(family, recipe)
     keys = [c.key() for c in cfgs]
     assert cfgs and len(keys) == len(set(keys))
@@ -44,20 +102,22 @@ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
 @gpu
-@pytest.mark.parametrize("family,shape", [("quant", {"M": 128, "K": 256, "source": "llama8b_test"}),
-                                          ("gemm", {"M": 128, "N": 128, "K": 256, "source": "llama8b_test"})])
-def test_sweep_writes_backend_column_and_resumes(tmp_path, family, shape):
+@pytest.mark.parametrize("family", ["quant", "gemm"])
+def test_sweep_writes_backend_column_and_resumes(tmp_path, backend, family):
     from fp4cost.harness.device import device_info
     from fp4cost.harness.sweep import SweepOptions, sweep
-    b, dev = get_backend("triton"), device_info()
-    small = [c for c in b.config_space(family, MX) if c.BLOCK_M <= 64][:2]
+    _need(backend, family)
+    b, dev, shape = backend, device_info(), SHAPES[family]
+    small = _small_configs(b, family, MX, 2)
     out = str(tmp_path / "t.csv")
     opts = SweepOptions(reps=4, warmup=1)
     sweep(family, MX, [shape], small, dev, out, opts, backend=b)
     df = pd.read_csv(out)
     assert list(df.columns) == csv_fields(b, family)
-    assert len(df) == 2 and (df["backend"] == "triton").all() and (df["status"] == "ok").all()
-    assert (df["threads_per_cta"] == 32 * df["cfg_num_warps"]).all()
+    assert len(df) == 2 and (df["backend"] == b.name).all() and (df["status"] == "ok").all()
+    assert ((df["threads_per_cta"] > 0) & (df["threads_per_cta"] % 32 == 0)).all()
+    if "cfg_num_warps" in df:
+        assert (df["threads_per_cta"] == 32 * df["cfg_num_warps"]).all()
     assert df[["median_a_us", "median_b_us"]].notna().all().all()
 
     sweep(family, MX, [shape], small, dev, out, opts, backend=b)  # resume: nothing left to do
@@ -65,14 +125,14 @@ def test_sweep_writes_backend_column_and_resumes(tmp_path, family, shape):
 
 
 @gpu
-def test_sweep_refuses_csv_from_another_column_set(tmp_path):
+def test_sweep_refuses_csv_from_another_column_set(tmp_path, backend):
     from fp4cost.harness.device import device_info
     from fp4cost.harness.sweep import SweepOptions, sweep
-    b = get_backend("triton")
+    b, fam = backend, _family(backend)
     out = tmp_path / "t.csv"
     out.write_text("family,recipe,config\n")  # pre-backend layout
     with pytest.raises(SystemExit):
-        sweep("quant", MX, [{"M": 128, "K": 256, "source": "x"}], b.config_space("quant", MX)[:1],
+        sweep(fam, MX, [SHAPES[fam]], b.config_space(fam, MX)[:1],
               device_info(), str(out), SweepOptions(reps=2, warmup=1), backend=b)
 
 
@@ -154,17 +214,17 @@ class _FakeTelemetry:
 
 
 @gpu
-def test_sweep_retimes_throttled_shape_once(tmp_path):
+def test_sweep_retimes_throttled_shape_once(tmp_path, backend):
     from fp4cost.harness.device import device_info
     from fp4cost.harness.sweep import SweepOptions, sweep
     from fp4cost.analysis import apply_clock_rule
-    b, dev = get_backend("triton"), device_info()
-    cfgs = [c for c in b.config_space("quant", MX) if c.BLOCK_M <= 64][:2]
+    b, dev, fam = backend, device_info(), _family(backend)
+    cfgs = _small_configs(b, fam, MX, 2)
     out = str(tmp_path / "t.csv")
-    shapes = [{"M": 128, "K": 256, "source": "llama8b_test"}]
+    shapes = [SHAPES[fam]]
     # first attempt: every reading throttled; the re-time is clean
     # readings in the first attempt: 1 warm-up (min 0 s) + 1 before timing + 2 configs x 4 reps
-    sweep("quant", MX, shapes, cfgs, dev, out, SweepOptions(reps=4, warmup=1, warmup_min_s=0), backend=b,
+    sweep(fam, MX, shapes, cfgs, dev, out, SweepOptions(reps=4, warmup=1, warmup_min_s=0), backend=b,
           telemetry=_FakeTelemetry(bad=1 + 1 + 2 * 4))
     df = pd.read_csv(out)
     assert sorted(df["attempt"].unique()) == [1, 2]
@@ -174,20 +234,20 @@ def test_sweep_retimes_throttled_shape_once(tmp_path):
     assert len(apply_clock_rule(df)) == 2 and (apply_clock_rule(df)["attempt"] == 2).all()
 
     # a second sweep call doesn't re-time again
-    sweep("quant", MX, shapes, cfgs, dev, out, SweepOptions(reps=4, warmup=1), backend=b,
+    sweep(fam, MX, shapes, cfgs, dev, out, SweepOptions(reps=4, warmup=1), backend=b,
           telemetry=_FakeTelemetry(bad=0))
     assert len(pd.read_csv(out)) == 4
 
 
 @gpu
-def test_sweep_flags_shape_still_throttled_after_retime(tmp_path):
+def test_sweep_flags_shape_still_throttled_after_retime(tmp_path, backend):
     from fp4cost.harness.device import device_info
     from fp4cost.harness.sweep import SweepOptions, sweep
     from fp4cost.analysis import apply_clock_rule, clock_filter
-    b, dev = get_backend("triton"), device_info()
-    cfgs = [c for c in b.config_space("quant", MX) if c.BLOCK_M <= 64][:2]
+    b, dev, fam = backend, device_info(), _family(backend)
+    cfgs = _small_configs(b, fam, MX, 2)
     out = str(tmp_path / "t.csv")
-    sweep("quant", MX, [{"M": 128, "K": 256, "source": "llama8b_test"}], cfgs, dev, out,
+    sweep(fam, MX, [SHAPES[fam]], cfgs, dev, out,
           SweepOptions(reps=4, warmup=1), backend=b, telemetry=_FakeTelemetry(bad=10**6))
     df = pd.read_csv(out)
     assert df["attempt"].max() == 2  # re-timed exactly once
@@ -195,25 +255,38 @@ def test_sweep_flags_shape_still_throttled_after_retime(tmp_path):
 
 
 @gpu
-def test_sweep_checks_every_seed_and_saves_failing_input(tmp_path):
+def test_sweep_checks_every_seed_and_saves_failing_input(tmp_path, backend):
     """A config that is wrong on input 3 only must be caught, marked wrong, and its input saved."""
-    from fp4cost.backends.triton import TritonBackend
     from fp4cost.harness.device import device_info
     from fp4cost.harness.sweep import SweepOptions, sweep
     from fp4cost.inputs import input_kind, input_seed, make_input
-    shape = {"M": 128, "K": 256, "source": "llama8b_test"}
-    x3 = make_input(128, 256, input_seed(shape, MX.tag(), 3), input_kind(3), "cuda", MX.group)
-    cfgs = [c for c in TritonBackend().config_space("quant", MX) if c.BLOCK_M <= 64][:2]
+    from fp4cost.reference import quantize
+    fam = _family(backend)
+    shape = SHAPES[fam]
+    if fam == "quant":
+        first3 = make_input(128, 256, input_seed(shape, MX.tag(), 3), input_kind(3), "cuda", MX.group)
+        saved_key = "x"
+    else:  # the sweep's A operand for input 3
+        first3 = quantize(make_input(128, 256, input_seed(shape, MX.tag() + "|a", 3), input_kind(3), "cuda",
+                                     MX.group), MX).packed
+        saved_key = "a_packed"
+    cfgs = _small_configs(backend, fam, MX, 2)
 
-    class Faulty(TritonBackend):
-        def quantize(self, x, recipe, cfg, **kw):
-            q, ck = super().quantize(x, recipe, cfg, **kw)
-            if cfg == cfgs[1] and torch.equal(x, x3):
-                q.packed[0, 0] ^= 1  # flip one bit, only on input 3
-            return q, ck
+    def corrupt_on_input_3(cfg, inputs, result):
+        first = inputs[0] if fam == "quant" else inputs[0].packed
+        if cfg == cfgs[1] and torch.equal(first, first3):
+            if fam == "quant":
+                result[0].packed[0, 0] ^= 1          # flip one bit of the codes
+            else:
+                # one wrong element, large next to the whole output (input 3 spans ~1e25, so a
+                # small absolute change is within rounding there)
+                out = result[0]
+                out[0, 0] += 4 * out.float().abs().max().to(out.dtype) + 1
+        return result
 
     out = str(tmp_path / "t.csv")
-    sweep("quant", MX, [shape], cfgs, device_info(), out, SweepOptions(reps=4, warmup=1), backend=Faulty())
+    sweep(fam, MX, [shape], cfgs, device_info(), out, SweepOptions(reps=4, warmup=1),
+          backend=_patched(backend, after=corrupt_on_input_3))
     df = pd.read_csv(out).set_index("config")
     good, bad = cfgs[0].key(), cfgs[1].key()
     assert df.loc[good, "status"] == "ok" and df.loc[good, "check_seeds"] == 10
@@ -222,7 +295,7 @@ def test_sweep_checks_every_seed_and_saves_failing_input(tmp_path):
     assert len(saved) == 1
     blob = torch.load(saved[0])
     assert blob["index"] == 3 and blob["configs"] == [bad]
-    assert torch.equal(blob["inputs"]["x"], x3.cpu())
+    assert torch.equal(blob["inputs"][saved_key], first3.cpu())
 
 
 class _ColdTelemetry:
@@ -239,14 +312,14 @@ class _ColdTelemetry:
 
 
 @gpu
-def test_warm_up_waits_for_the_gpu_to_leave_idle(tmp_path):
+def test_warm_up_waits_for_the_gpu_to_leave_idle(tmp_path, backend):
     from fp4cost.harness.device import device_info
     from fp4cost.harness.sweep import SweepOptions, sweep
-    b, dev = get_backend("triton"), device_info()
-    cfgs = [c for c in b.config_space("quant", MX) if c.BLOCK_M <= 64][:2]
+    b, dev, fam = backend, device_info(), _family(backend)
+    cfgs = _small_configs(b, fam, MX, 2)
     out = str(tmp_path / "t.csv")
     tel = _ColdTelemetry(cold=5)
-    sweep("quant", MX, [{"M": 128, "K": 256, "source": "llama8b_test"}], cfgs, dev, out,
+    sweep(fam, MX, [SHAPES[fam]], cfgs, dev, out,
           SweepOptions(reps=4, warmup=1, warmup_min_s=0, check_seeds=1), backend=b, telemetry=tel)
     df = pd.read_csv(out)
     assert (df["block_pstate_max"] == 1).all() and (df["block_clock_min"] == 2600).all()  # timed warm
@@ -283,52 +356,55 @@ def test_cupti_attributes_kernels_to_each_sample():
 
 @gpu
 @pytest.mark.parametrize("timer", ["cupti", "events"])
-def test_sweep_records_timer_and_one_kernel_per_call(tmp_path, timer):
+@pytest.mark.parametrize("family", ["quant", "gemm"])
+def test_sweep_records_timer_and_kernels_per_call(tmp_path, backend, family, timer):
     from fp4cost.harness.device import device_info
     from fp4cost.harness.sweep import SweepOptions, sweep
-    b = get_backend("triton")
-    cfgs = [c for c in b.config_space("gemm", NV) if c.BLOCK_M <= 64][:2]
+    _need(backend, family)
+    b = backend
+    assert b.name in KERNELS_PER_CALL, f"declare kernels per call for {b.name} in KERNELS_PER_CALL"
+    cfgs = _small_configs(b, family, NV, 2)
     out = str(tmp_path / "t.csv")
-    sweep("gemm", NV, [{"M": 128, "N": 128, "K": 256, "source": "llama8b_test"}], cfgs, device_info(), out,
+    sweep(family, NV, [SHAPES[family]], cfgs, device_info(), out,
           SweepOptions(reps=4, warmup=1, warmup_min_s=0, check_seeds=1, timer=timer), backend=b)
     df = pd.read_csv(out)
     assert (df["timer"] == timer).all()
     if timer == "cupti":
-        assert (df["kernels_per_call"] == 1).all()  # NVFP4 alpha precomputed: only the GEMM kernel
+        # NVFP4: the GEMM's alpha and the quantizer's global scale are precomputed, so a timed
+        # call launches only the backend's own kernels
+        assert (df["kernels_per_call"] == KERNELS_PER_CALL[b.name][family]).all()
         assert (df["median_us"] < df["median_event_us"]).all()
     else:
         assert (df["median_us"] == df["median_event_us"]).all()
 
 
-def _raising_backend(cfgs, errors):
-    """Triton backend whose quantize raises errors[i] for cfgs[i]; other configs run normally."""
-    from fp4cost.backends.triton import TritonBackend
+def _raising_backend(b, cfgs, errors):
+    """b with launches that raise errors[i] for cfgs[i]; other configs run normally."""
     table = dict(zip(cfgs, errors))
 
-    class Raising(TritonBackend):
-        def quantize(self, x, recipe, cfg, **kw):
-            if cfg in table:
-                raise table[cfg]
-            return super().quantize(x, recipe, cfg, **kw)
+    def before(cfg):
+        if cfg in table:
+            raise table[cfg]
 
-    return Raising()
+    return _patched(b, before=before)
 
 
 @gpu
-def test_sweep_records_failing_configs_and_keeps_going(tmp_path):
+def test_sweep_records_failing_configs_and_keeps_going(tmp_path, backend):
     """Compile errors, out-of-resources, OOM and runtime errors become CSV rows with a status;
     the healthy config is timed on every shape and the sweep finishes."""
     from triton.runtime.errors import OutOfResources
     from fp4cost.harness.device import device_info
     from fp4cost.harness.sweep import SweepOptions, sweep
-    cfgs = [c for c in get_backend("triton").config_space("quant", MX) if c.BLOCK_M <= 64][:5]
+    fam = _family(backend)
+    cfgs = _small_configs(backend, fam, MX, 5)
     errors = [AssertionError("K=256 not divisible by BLOCK_K"), OutOfResources(120000, 101376, "shared memory"),
               torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB"),
               RuntimeError("some launch failure")]
-    b = _raising_backend(cfgs[1:], errors)
-    shapes = [{"M": 128, "K": 256, "source": "llama8b_test"}, {"M": 256, "K": 256, "source": "llama8b_test"}]
+    b = _raising_backend(backend, cfgs[1:], errors)
+    shapes = [SHAPES[fam], {**SHAPES[fam], "M": 256}]
     out = str(tmp_path / "t.csv")
-    sweep("quant", MX, shapes, cfgs, device_info(), out, SweepOptions(reps=4, warmup=1, warmup_min_s=0), backend=b)
+    sweep(fam, MX, shapes, cfgs, device_info(), out, SweepOptions(reps=4, warmup=1, warmup_min_s=0), backend=b)
     df = pd.read_csv(out)
     assert len(df) == 2 * 5 and df["shape_M"].nunique() == 2                 # every (shape, config) has a row
     by = df.groupby("config")
@@ -345,19 +421,20 @@ def test_sweep_records_failing_configs_and_keeps_going(tmp_path):
 
 
 @gpu
-def test_sweep_stops_cleanly_when_cuda_context_is_lost(tmp_path, monkeypatch):
+def test_sweep_stops_cleanly_when_cuda_context_is_lost(tmp_path, monkeypatch, backend):
     """An illegal memory access poisons the CUDA context: the sweep must stop with a clear error
     instead of marking every later config as a runtime error."""
     from fp4cost.harness import sweep as S
     from fp4cost.harness.device import device_info
-    cfgs = [c for c in get_backend("triton").config_space("quant", MX) if c.BLOCK_M <= 64][:3]
-    b = _raising_backend(cfgs[1:2], [RuntimeError("CUDA error: an illegal memory access was encountered")])
+    fam = _family(backend)
+    cfgs = _small_configs(backend, fam, MX, 3)
+    b = _raising_backend(backend, cfgs[1:2], [RuntimeError("CUDA error: an illegal memory access was encountered")])
     monkeypatch.setattr(S, "_cuda_alive", lambda: False)                  # simulate the dead context
     out = tmp_path / "t.csv"
-    shape = {"M": 128, "K": 256, "source": "llama8b_test"}
+    shape = SHAPES[fam]
     opts = S.SweepOptions(reps=4, warmup=1, warmup_min_s=0)
     with pytest.raises(S.CudaContextLost, match=cfgs[1].key()):
-        S.sweep("quant", MX, [shape], cfgs, device_info(), str(out), opts, backend=b)
+        S.sweep(fam, MX, [shape], cfgs, device_info(), str(out), opts, backend=b)
     df = pd.read_csv(out)
     # only the crash is recorded: configs that never ran get no row (decision D28)
     assert list(df["config"]) == [cfgs[1].key()]
@@ -365,35 +442,36 @@ def test_sweep_stops_cleanly_when_cuda_context_is_lost(tmp_path, monkeypatch):
 
     # restart (healthy context): the remaining configs run, the crashing one is not retried
     monkeypatch.setattr(S, "_cuda_alive", lambda: True)
-    S.sweep("quant", MX, [shape], cfgs, device_info(), str(out), opts, backend=get_backend("triton"))
+    S.sweep(fam, MX, [shape], cfgs, device_info(), str(out), opts, backend=backend)
     df = pd.read_csv(out).set_index("config")
     assert sorted(df.index) == sorted(c.key() for c in cfgs) and df.index.is_unique   # one row per config
     assert df.loc[cfgs[1].key(), "detail"].startswith(S.CONTEXT_LOST)
     assert (df.drop(index=cfgs[1].key())["status"] == "ok").all()
 
     # a third call finds the shape done
-    S.sweep("quant", MX, [shape], cfgs, device_info(), str(out), opts, backend=get_backend("triton"))
+    S.sweep(fam, MX, [shape], cfgs, device_info(), str(out), opts, backend=backend)
     assert len(pd.read_csv(out)) == 3
 
 
 @gpu
-def test_sweep_resumes_past_two_crashing_configs(tmp_path, monkeypatch):
+def test_sweep_resumes_past_two_crashing_configs(tmp_path, monkeypatch, backend):
     from fp4cost.harness import sweep as S
     from fp4cost.harness.device import device_info
-    cfgs = [c for c in get_backend("triton").config_space("quant", MX) if c.BLOCK_M <= 64][:3]
-    shape = {"M": 128, "K": 256, "source": "llama8b_test"}
+    fam = _family(backend)
+    cfgs = _small_configs(backend, fam, MX, 3)
+    shape = SHAPES[fam]
     opts = S.SweepOptions(reps=4, warmup=1, warmup_min_s=0)
     out = str(tmp_path / "t.csv")
     alive = {"v": False}
     monkeypatch.setattr(S, "_cuda_alive", lambda: alive["v"])
     boom = RuntimeError("CUDA error: an illegal memory access was encountered")
     # every config but the first would crash; each run records one crash and stops
-    b = _raising_backend(cfgs[1:], [boom, boom])
+    b = _raising_backend(backend, cfgs[1:], [boom, boom])
     for _ in range(2):
         with pytest.raises(S.CudaContextLost):
-            S.sweep("quant", MX, [shape], cfgs, device_info(), out, opts, backend=b)
+            S.sweep(fam, MX, [shape], cfgs, device_info(), out, opts, backend=b)
     alive["v"] = True
-    S.sweep("quant", MX, [shape], cfgs, device_info(), out, opts, backend=b)
+    S.sweep(fam, MX, [shape], cfgs, device_info(), out, opts, backend=b)
     df = pd.read_csv(out).set_index("config")
     assert df.index.is_unique and len(df) == 3
     assert df.loc[cfgs[0].key(), "status"] == "ok"
@@ -401,15 +479,16 @@ def test_sweep_resumes_past_two_crashing_configs(tmp_path, monkeypatch):
 
 
 @gpu
-def test_sweep_continues_after_a_recoverable_runtime_error(tmp_path, monkeypatch):
+def test_sweep_continues_after_a_recoverable_runtime_error(tmp_path, monkeypatch, backend):
     from fp4cost.harness import sweep as S
     from fp4cost.harness.device import device_info
-    cfgs = [c for c in get_backend("triton").config_space("quant", MX) if c.BLOCK_M <= 64][:3]
-    b = _raising_backend(cfgs[1:2], [RuntimeError("recoverable")])
+    fam = _family(backend)
+    cfgs = _small_configs(backend, fam, MX, 3)
+    b = _raising_backend(backend, cfgs[1:2], [RuntimeError("recoverable")])
     calls = []
     monkeypatch.setattr(S, "_cuda_alive", lambda: calls.append(1) or True)
     out = str(tmp_path / "t.csv")
-    S.sweep("quant", MX, [{"M": 128, "K": 256, "source": "llama8b_test"}], cfgs, device_info(), out,
+    S.sweep(fam, MX, [SHAPES[fam]], cfgs, device_info(), out,
             S.SweepOptions(reps=4, warmup=1, warmup_min_s=0), backend=b)
     df = pd.read_csv(out).set_index("config")
     assert calls and df.loc[cfgs[1].key(), "status"] == "runtime_error"

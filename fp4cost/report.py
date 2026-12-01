@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 
 from .analysis import (CLOCK_DROP, GATE_MEDIAN, clock_table, GATE_P90, GATE_SET, RQ3_SHARE, RQ3_SLOWDOWN, _shape_cols, _times,
-                       _with_shape_set, rq3_table, spread_table)
+                       _with_shape_set, regime_breakdown, rq3_table, spread_table)
 
 STATUS_ORDER = ["ok", "wrong", "compile_error", "runtime_error", "not_applicable"]
 STATUS_LABEL = {"ok": "ok", "wrong": "wrong result", "compile_error": "compile error",
@@ -109,16 +109,16 @@ def verdict_cards(spread: pd.DataFrame) -> str:
         cards.append(
             f'<div class="card"><div class="card-head"><span class="pill {state}">'
             f'<span aria-hidden="true">{"✓" if state == "pass" else "✕"}</span> Gate {"passes" if state == "pass" else "fails"}</span>'
-            f'<span class="muted">{passed.sum()}/{len(g)} groups</span></div>'
+            f'<span class="muted">{passed.sum()}/{len(g)} recipes</span></div>'
             f'<div class="card-title">{esc(be)} / {esc(fam)}</div>'
             f'<dl><dt>Best median speedup</dt><dd>{_fmt(best["speedup_median"])}×</dd>'
             f'<dt>Its p90</dt><dd>{_fmt(best["speedup_p90"])}×</dd>'
-            f'<dt>Group</dt><dd class="mono">{esc(best["recipe"])} · {esc(best["regime"])}</dd></dl></div>')
+            f'<dt>Recipe</dt><dd class="mono">{esc(best["recipe"])}</dd></dl></div>')
     return f'<div class="cards">{"".join(cards)}</div>'
 
 
 def gate_chart(spread: pd.DataFrame) -> str:
-    g = spread.sort_values(["shape_set", "backend", "family", "recipe", "regime"]).reset_index(drop=True)
+    g = spread.sort_values(["shape_set", "backend", "family", "recipe"]).reset_index(drop=True)
     if g.empty:
         return ""
     row_h, top = 30, 24
@@ -149,9 +149,9 @@ def gate_chart(spread: pd.DataFrame) -> str:
 
 def spread_charts(ok: pd.DataFrame, spread: pd.DataFrame) -> str:
     out = []
-    for _, r in spread.sort_values(["backend", "family", "recipe", "regime", "shape_set"]).iterrows():
+    for _, r in spread.sort_values(["backend", "family", "recipe", "shape_set"]).iterrows():
         g = ok[(ok["backend"] == r["backend"]) & (ok["family"] == r["family"]) & (ok["recipe"] == r["recipe"])
-               & (ok["regime"] == r["regime"]) & (ok["shape_set"] == r["shape_set"])]
+               & (ok["shape_set"] == r["shape_set"])]
         t = _times(g, "median_us")
         ratio = t.div(t.min(axis=1), axis=0)
         static = r["static_config"]
@@ -444,8 +444,8 @@ def build_report(df: pd.DataFrame, sources: list[str], demo: bool = False, bare:
     if spread.empty:
         parts.append('<p class="empty">No legal (status ok) rows yet.</p>')
     else:
-        parts.append(_section("Gate verdict", f"Llama shapes only. A family passes when, in some group, the median "
-                              f"speedup reaches {GATE_MEDIAN}× or the p90 reaches {GATE_P90}×.",
+        parts.append(_section("Gate verdict", f"Llama shapes only, all L2 regimes pooled. A family passes when, for some recipe, "
+                              f"the median speedup reaches {GATE_MEDIAN}× or the p90 reaches {GATE_P90}×.",
                               verdict_cards(spread), "verdict"))
         parts.append(_section("Speedup over the best static config",
                               "Per group: how much faster the per-shape oracle is than the single best fixed config. "
@@ -474,8 +474,17 @@ def build_report(df: pd.DataFrame, sources: list[str], demo: bool = False, bare:
                 table(rq3, ["backend", "family", "regime", "shape_set", "src", "dst", "n_shapes", "n_legal",
                             "share_slower", "slowdown_median", "share_illegal", "share_slower_fallback",
                             "recipe_matters"]), "rq3"))
+        breakdown = regime_breakdown(df)
+        if not breakdown.empty:
+            parts.append(_section(
+                "Breakdown by L2 regime",
+                "Descriptive only, never part of the verdict. speedup: the gate group's static default on this "
+                "regime's shapes. own: the regime's own static default.",
+                table(breakdown, ["backend", "family", "recipe", "shape_set", "regime", "n_shapes", "static_config",
+                                  "speedup_median", "speedup_p90", "speedup_max", "own_static_config",
+                                  "own_speedup_median", "own_speedup_p90", "note"]), "regimes"))
         parts.append(_section("All groups", "The numbers behind the charts above.",
-                              table(spread, ["backend", "family", "recipe", "regime", "shape_set", "n_shapes",
+                              table(spread, ["backend", "family", "recipe", "shape_set", "n_shapes",
                                              "n_configs", "static_config", "speedup_median", "speedup_p90",
                                              "speedup_max", "speedup_median_naive", "gate_pass", "note"],
                                     {"gate_pass": lambda v: "–" if v is None or (isinstance(v, float) and math.isnan(v))

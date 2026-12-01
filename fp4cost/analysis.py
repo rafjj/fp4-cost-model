@@ -1,6 +1,6 @@
 """RQ1: spread analysis and the pre-registered gating rule.
 
-For each group (backend, family, recipe, L2 regime):
+For each gate group (backend, family, recipe, shape set), decision D35:
   * oracle(shape)   = fastest legal config for that shape
   * static default  = the single config, legal on every shape, that minimises
                       the geometric mean of time / oracle over all shapes
@@ -11,6 +11,12 @@ For each group (backend, family, recipe, L2 regime):
 Only the Llama layer shapes decide the gate. Wave-boundary and other probe
 shapes are built to make config choice matter, so they are reported as a
 separate stress-test shape set and never count toward it.
+
+The gate pools all Llama shapes of a (backend, family, recipe): 24 GEMM shapes,
+12 quantizer shapes. It used to group by L2 regime as well (3-11 shapes per
+group, p90 close to the max, a family passing if any of 6 groups passed). The
+per-regime numbers are still computed for every group by regime_breakdown():
+always reported, descriptive only, never part of the verdict (D35).
 
 Oracle noise guard: the oracle is the fastest of many noisy measurements, so
 taking it from the same samples it is scored on inflates the spread. When the
@@ -82,6 +88,7 @@ THROTTLE_BAD_MASK = sum(THROTTLE_BAD.values())
 
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 GATE_SET = "llama"
+GATE_GROUP = ("backend", "family", "recipe", "shape_set")  # D35: no regime in the gate group
 
 
 def _shape_cols(df: pd.DataFrame) -> list[str]:
@@ -190,9 +197,8 @@ def _has_halves(g: pd.DataFrame) -> bool:
     return {"median_a_us", "median_b_us"} <= set(g.columns) and g[["median_a_us", "median_b_us"]].notna().all().all()
 
 
-def spread_table(df: pd.DataFrame, group_cols=("backend", "family", "recipe", "regime", "shape_set"),
-                 clock_rule: bool = True) -> pd.DataFrame:
-    """One row per group. gate_pass is set only for the Llama shape set (None elsewhere).
+def spread_table(df: pd.DataFrame, group_cols=GATE_GROUP, clock_rule: bool = True) -> pd.DataFrame:
+    """One row per gate group. gate_pass is set only for the Llama shape set (None elsewhere).
     clock_rule=False keeps clock-invalid shapes (the robustness check)."""
     df = apply_clock_rule(df, clock_rule)
     ok = _with_shape_set(df[df["status"] == "ok"])
@@ -230,40 +236,88 @@ def _static_default(ratio: pd.DataFrame) -> tuple[str, str]:
     return best, note
 
 
-def _spread_one(g: pd.DataFrame) -> dict:
+def _speedups(g: pd.DataFrame, static: str | None = None) -> dict:
+    """Per-shape speedup of the per-shape oracle over a static config (static time / oracle time).
+
+    static=None picks the group's own static default; passing one scores that config instead
+    (the regime breakdown scores the gate group's default on each regime's shapes)."""
     # naive: choose and score on the same per-config medians
     t = _times(g, "median_us")
     ratio = t.div(t.min(axis=1), axis=0)
-    static_naive, note = _static_default(ratio)
-    speedup_naive = ratio[static_naive].dropna()
+    static_naive, note = _static_default(ratio) if static is None else (static, "")
+    speedup_naive = ratio[static_naive].dropna() if static_naive in ratio else pd.Series(dtype=float)
 
     if _has_halves(g):
         # guarded: choose the oracle config and the static default on half A, score both on half B
         ta, tb = _times(g, "median_a_us"), _times(g, "median_b_us")
-        static, note = _static_default(ta.div(ta.min(axis=1), axis=0))
+        if static is None:
+            static, note = _static_default(ta.div(ta.min(axis=1), axis=0))
         oracle_cfg = ta.idxmin(axis=1)
         oracle_b = pd.Series([tb.at[s, c] for s, c in oracle_cfg.items()], index=oracle_cfg.index)
-        speedup = (tb[static] / oracle_b).dropna()
+        speedup = (tb[static] / oracle_b).dropna() if static in tb else pd.Series(dtype=float)
         guarded = True
     else:
         static, speedup, guarded = static_naive, speedup_naive, False
         note = "; ".join(filter(None, [note, "no split-half medians: oracle not noise-guarded"]))
+    if speedup.empty:
+        note = "; ".join(filter(None, [note, f"static config {static} is not legal on any shape here"]))
+    return {"ratio": ratio, "static": static, "speedup": speedup, "speedup_naive": speedup_naive,
+            "guarded": guarded, "note": note}
 
-    med, p90 = float(speedup.median()), float(speedup.quantile(0.9))
+
+def _q(s: pd.Series, f: str) -> float:
+    if s.empty:
+        return float("nan")
+    return round(float(s.median() if f == "median" else s.quantile(0.9) if f == "p90" else s.max()), 3)
+
+
+def _spread_one(g: pd.DataFrame) -> dict:
+    r = _speedups(g)
+    speedup, naive = r["speedup"], r["speedup_naive"]
+    med, p90 = _q(speedup, "median"), _q(speedup, "p90")
     return {
-        "n_shapes": len(ratio),
-        "n_configs": ratio.shape[1],
-        "static_config": static,
-        "speedup_median": round(med, 3),
-        "speedup_p90": round(p90, 3),
-        "speedup_max": round(float(speedup.max()), 3),
-        "worst_shape": str(speedup.idxmax()),
-        "speedup_median_naive": round(float(speedup_naive.median()), 3),
-        "speedup_p90_naive": round(float(speedup_naive.quantile(0.9)), 3),
-        "noise_guarded": guarded,
+        "n_shapes": len(r["ratio"]),
+        "n_configs": r["ratio"].shape[1],
+        "static_config": r["static"],
+        "speedup_median": med,
+        "speedup_p90": p90,
+        "speedup_max": _q(speedup, "max"),
+        "worst_shape": str(speedup.idxmax()) if not speedup.empty else "",
+        "speedup_median_naive": _q(naive, "median"),
+        "speedup_p90_naive": _q(naive, "p90"),
+        "noise_guarded": r["guarded"],
         "gate_pass": bool(med >= GATE_MEDIAN or p90 >= GATE_P90),
-        "note": note,
+        "note": r["note"],
     }
+
+
+def regime_breakdown(df: pd.DataFrame, clock_rule: bool = True) -> pd.DataFrame:
+    """Per gate group and L2 regime: descriptive only, never part of the verdict (decision D35).
+
+    Always computed, whatever the gate says, so it can't become a search for a passing subgroup.
+    Two views per regime:
+      * speedup_* : the gate group's static default scored on this regime's shapes, i.e. the
+        gate's own number split by regime (where does the spread come from?);
+      * own_*     : the regime's own static default, the number the old per-regime gate used
+        (would a per-regime default close the gap?).
+    """
+    df = apply_clock_rule(df, clock_rule)
+    ok = _with_shape_set(df[df["status"] == "ok"])
+    if "regime" not in ok.columns:
+        return pd.DataFrame()
+    rows = []
+    for key, g in ok.groupby(list(GATE_GROUP)):
+        static = _speedups(g)["static"]
+        for regime, gr in g.groupby("regime"):
+            mine, own = _speedups(gr, static=static), _speedups(gr)
+            rows.append({**dict(zip(GATE_GROUP, key)), "regime": regime, "n_shapes": len(mine["ratio"]),
+                         "static_config": static,
+                         "speedup_median": _q(mine["speedup"], "median"), "speedup_p90": _q(mine["speedup"], "p90"),
+                         "speedup_max": _q(mine["speedup"], "max"),
+                         "own_static_config": own["static"],
+                         "own_speedup_median": _q(own["speedup"], "median"), "own_speedup_p90": _q(own["speedup"], "p90"),
+                         "note": mine["note"]})
+    return pd.DataFrame(rows)
 
 
 def legality_table(df: pd.DataFrame) -> pd.DataFrame:

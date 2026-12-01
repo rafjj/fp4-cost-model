@@ -60,8 +60,9 @@ exists, and every change is recorded here.
 | D30 | 2026-11-26 | Keep small-BLOCK_K quantizer configs despite narrow scale stores; add a scale-bytes-per-row feature; layout question opened | done `c9ab3b4` |
 | D31 | 2026-11-26 | Review fixes: NVML handle via the device UUID, SR seed in `Backend.quantize`, `n_regs` tested against the driver, script cleanups | done `734d27a` |
 | D32 | 2026-11-26 | Sweep checks poison output buffers and cover every GEMM tile; `evaluate()` scores each (context, shape) separately | done `9f9ebab` |
-| D33 | 2026-12-01 | Clean L2 flush: read a never-written buffer >= 2x L2 instead of `zero_()`; verified with Nsight Compute | done |
-| D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done |
+| D33 | 2026-12-01 | Clean L2 flush: read a never-written buffer >= 2x L2 instead of `zero_()`; verified with Nsight Compute | done `8e74de2` |
+| D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done `8e74de2` |
+| D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done |
 
 ---
 
@@ -120,7 +121,7 @@ workloads.
 `llama` and everything else to `stress`. `spread_table` groups by shape set and
 sets `gate_pass` only for the Llama set. The gate thresholds stay as in the
 plan: median speedup >= 1.15 or p90 >= 1.5, per family and per L2 regime.
-Code: `fp4cost/analysis.py`.
+Code: `fp4cost/analysis.py`. (Grouping changed by D35: all L2 regimes pooled.)
 
 **Status.** Done, `4f9a5c0`.
 
@@ -1360,6 +1361,91 @@ timed after a long compile.
 
 **Status.** Done.
 
+### D35. Gate over all Llama shapes; regime breakdown is descriptive
+
+**In short.** The gate used to group by (backend, family, recipe, L2 regime):
+3 to 11 shapes per group, and a family passed if any of its 6 groups passed.
+Now it pools all Llama shapes of a (backend, family, recipe): 24 GEMM shapes,
+12 quantizer shapes. Thresholds unchanged (median >= 1.15 or p90 >= 1.5). A
+per-regime breakdown is computed and printed for every group, every time, and
+never changes the verdict.
+
+**Why.**
+- **p90 over 3-4 values is the maximum.** With pandas' interpolation, p90 of 4
+  values sits between the 3rd and 4th, so one noisy shape could carry a group,
+  and a family had 6 groups to try. Over 12 shapes p90 lies between the 2nd and
+  3rd largest, over 24 between the 3rd and 4th: a real tail, not one shape.
+- **Fewer looks.** A family now passes if either of its 2 recipes passes, not any
+  of 6 groups. Two recipes stay separate on purpose: MXFP4 and NVFP4 are
+  different formats deployed separately, not resamples of one measurement.
+- **Regimes depend on the card.** Regime = compulsory working set vs L2
+  (`features.l2_regime`). Llama shapes on the 5060 Ti (32 MB L2): GEMM 3 in L2,
+  10 mixed, 11 DRAM; quantizer 4/4/4. With a 96 MB L2 the GEMM split would be
+  11/11/2 and the quantizer 8/3/1. Per-regime gate groups would hold different
+  shapes on the week-6 card; the pooled set is the same shapes everywhere.
+
+**Points the user asked to log, as discussed.**
+- **What the thresholds protect, and what they don't.** The p90 arm catches a
+  large effect confined to one regime, provided it covers enough shapes. With
+  every other shape at 1.0, p90 >= 1.5 needs:
+
+  | set | shapes with the effect | smallest effect that passes |
+  |---|---|---|
+  | quantizer, 12 shapes | 1 | never |
+  | | 2 (17%) | 1.56x |
+  | | 3 or more (25%) | 1.50x |
+  | GEMM, 24 shapes | 1-2 | never |
+  | | 3 (12%) | 1.72x |
+  | | 4 or more (17%) | 1.50x |
+
+  Every regime holds at least 3 shapes, so an effect of about 1.5x over most of
+  any regime passes (the GEMM in-L2 regime, 3 shapes, needs 1.72x). What is
+  **not** protected: a moderate effect, 1.15x to 1.5x, confined to a minority
+  regime. The median arm needs more than half the shapes, the p90 arm needs
+  1.5x. The old per-regime gate would have passed it through that regime's
+  median. This is an accepted cost of the change, not something the thresholds
+  prevent; the breakdown below keeps such an effect visible.
+- **Dependence on the token-count grid.** The verdict depends on which shapes
+  are pooled, and the regime mix follows from M. What matches real workloads:
+  each (projection, M) is one projection of a layer forward at that token
+  count, so the four projections weigh equally, as in a layer, and M is what
+  serving varies. What doesn't: the grid (M = 128, 512, 1024, 2048, 4096, 8192,
+  equal weight, no 256) is a design choice covering prefill and chunked-prefill
+  sizes, not a measured workload distribution; there are no decode sizes (open
+  question); and the gate weighs shapes equally, not by runtime (gate_up is 6 of
+  24 shapes, all DRAM-bound, but dominates layer time). So the verdict is stated
+  as: config sensitivity per shape over this grid, one vote per shape. End-to-end
+  gain is the week-12 layer check.
+- **Per-regime breakdown.** Proposed by the user for a family that fails the
+  aggregate gate; made unconditional instead: if it only appeared after a
+  failure, it would be a search for a passing subgroup, the multiple-looks
+  problem this change removes. `regime_breakdown()` gives, per gate group and
+  regime: n shapes; the gate's static default scored on that regime's shapes
+  (`speedup_median/p90/max`: where the gate's number comes from); and the
+  regime's own static default (`own_*`: the number the old gate used, i.e.
+  whether a per-regime default would close the gap). A note marks a regime
+  where the gate's static default is illegal. Pre-registered use: a
+  regime-confined effect is reported as a finding ("config choice matters in
+  the DRAM regime"); scoping RQ2 to a regime would be a separate, logged
+  decision.
+
+**Details.**
+- `GATE_GROUP = ("backend", "family", "recipe", "shape_set")` in
+  `fp4cost/analysis.py`; `spread_table` groups by it. `_speedups()` factors out
+  the oracle/static scoring so the breakdown can score a given static config.
+- `analyze_spread.py` prints the breakdown after the gate table and writes it
+  to `spread_summary.json`; the verdict names the recipes that pass. The report
+  has a "Breakdown by L2 regime" section; verdict cards count recipes.
+- Tests (`tests/test_gate_grouping.py`, with and without split halves): one gate
+  row per recipe; a 1.3x effect on the 4 in-L2 shapes fails the pooled gate
+  (median 1.0, p90 1.3) and shows as 1.3x in the breakdown; a 1.6x effect on 3
+  of 12 shapes passes; the breakdown exists when the gate passes; a static
+  default illegal on a regime gives NaN plus a note.
+- RQ3 still compares recipes per regime (unchanged; not a gate).
+- Allowed as a protocol change: no week-5 data exists.
+
+**Status.** Done.
+
 ---
 
 ## Steps taken
@@ -1452,6 +1538,9 @@ timed after a long compile.
 - User proposed a thermal guard; discussed, then measured a cooling curve and
   set the guard from it: T_base + 5 C, 45 s cap, no 60 C floor (D34).
   Chunking of long blocks deferred until GEMM block data; drift now logged.
+- Gate grouping decided (D35): pooled Llama shapes per (backend, family,
+  recipe); regime breakdown always reported, descriptive only. Logged the
+  protection limits of the thresholds and the token-grid dependence.
 - Tests: 232 passed, 2 skipped (`results/logs/pytest_d33_d34.log`). Quantizer
   quick sweep smoke run with the new columns (`results/logs/smoke_d33_d34.log`).
 
@@ -1459,11 +1548,6 @@ timed after a long compile.
 
 ## Open questions
 
-- **Gate groups are small.** The gate groups by (recipe, L2 regime) within the
-  Llama set: 4 shapes per group for the quantizers, 3 to 11 for the GEMM.
-  p90 over 4 values is nearly the max, and a family passes if any of its 6
-  groups passes. Option: gate over all Llama shapes per (backend, family,
-  recipe), with regime as a breakdown; thresholds unchanged.
 - **EVICT doubles the GEMM space** (D29) on probes that showed no gain; crossing
   it with a subset of configs would halve the cost.
 - **Chunking long timing blocks** (D34). Deferred: decide from

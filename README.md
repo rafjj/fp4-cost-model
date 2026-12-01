@@ -114,7 +114,7 @@ Knobs for the MXFP4 GEMM first, then families A and B.
 - ✅ Harness: L2 flush, NVML logging (one reading per sample), randomized
   (config, repetition) order, correctness on every config before timing.
 - ✅ Protocol: split-half noise guard, Llama shapes gate / wave shapes as
-  stress test, L2 regimes, clock rule, thresholds and RQ criteria frozen in
+  stress test, L2 regimes (breakdown only, D35), clock rule, thresholds and RQ criteria frozen in
   `fp4cost/analysis.py`.
 - ✅ GEMM knobs: tile M/N/K, stages, warps, swizzle (`GROUP_M`).
 - ❌ GEMM knob: split-K.
@@ -143,7 +143,10 @@ thresholds live in `fp4cost/analysis.py` (`GATE_MEDIAN = 1.15`,
 `RQ4_*`). Commit any change to them **before** the run.
 
 Only the Llama layer shapes decide the gate; wave-boundary and probe shapes are
-reported as a separate `stress` shape set. The oracle is noise-guarded: each
+reported as a separate `stress` shape set. The gate pools all Llama shapes of a
+(backend, family, recipe), every L2 regime together: 24 GEMM shapes, 12
+quantizer shapes; a family passes if either recipe does. A breakdown by L2
+regime is always printed next to it, descriptive only (D35). The oracle is noise-guarded: each
 config's samples are split into interleaved halves (`median_a_us`,
 `median_b_us`), the oracle and static default are chosen on half A and scored
 on half B, and the unguarded `speedup_*_naive` numbers are printed alongside.

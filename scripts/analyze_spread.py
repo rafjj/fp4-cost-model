@@ -2,7 +2,7 @@
 
     python scripts/analyze_spread.py results/quant_*.csv results/gemm_*.csv
 
-Prints, per (family, recipe, L2 regime, shape set): the best static config, the
+Prints, per (backend, family, recipe, shape set): the best static config, the
 median and p90 speedup of the per-shape oracle over it (noise-guarded: chosen on
 half the samples, scored on the other half; naive numbers alongside), and GATE
 PASS/FAIL. Only the Llama shape set gates; probe shapes are a stress test. Also prints
@@ -20,7 +20,7 @@ import pandas as pd  # noqa: E402
 
 from fp4cost.analysis import (  # noqa: E402
     GATE_MEDIAN, GATE_P90, GATE_SET, RQ2_K, RQ2_REGRET, RQ2_SHARE, RQ3_SHARE, RQ3_SLOWDOWN, RQ4_MAX_FRACTION,
-    RQ4_REGRET, CLOCK_DROP, clock_table, legality_table, noise_table, rq3_detail, rq3_table, spread_table,
+    RQ4_REGRET, CLOCK_DROP, clock_table, legality_table, noise_table, rq3_detail, rq3_table, spread_table, regime_breakdown,
 )
 
 
@@ -44,7 +44,7 @@ def main():
 
     spread = spread_table(df)
     print(f"\n== Spread vs best static config  (gate: median >= {GATE_MEDIAN} or p90 >= {GATE_P90}) ==")
-    cols = ["backend", "family", "recipe", "regime", "shape_set", "n_shapes", "n_configs", "static_config",
+    cols = ["backend", "family", "recipe", "shape_set", "n_shapes", "n_configs", "static_config",
             "speedup_median", "speedup_p90", "speedup_max", "speedup_median_naive", "speedup_p90_naive",
             "gate_pass", "note"]
     print(spread[cols].to_string(index=False))
@@ -57,6 +57,13 @@ def main():
         print(raw[cols].to_string(index=False))
     else:
         print("  (same result without the clock rule)")
+
+    breakdown = regime_breakdown(df)
+    if not breakdown.empty:
+        print("\n== Breakdown by L2 regime (descriptive, never part of the verdict: D35) ==")
+        print("  speedup_*: the gate group's static default on this regime's shapes; "
+              "own_*: the regime's own static default")
+        print(breakdown.to_string(index=False))
 
     print(f"\nSuccess criteria (fixed before data): RQ2 within {RQ2_REGRET:.0%} at k<={RQ2_K} on >={RQ2_SHARE:.0%} "
           f"of shapes; RQ3 >{RQ3_SLOWDOWN:.0%} slower on >={RQ3_SHARE:.0%} of legal shapes; "
@@ -80,13 +87,14 @@ def main():
         passed_keys = set(map(tuple, passed[keys].values))
         for be, fam in sorted(passed_keys):
             groups = passed[(passed["backend"] == be) & (passed["family"] == fam)]
-            print(f"  {be}/{fam}: PASS in {len(groups)} group(s) -> continue to RQ2-RQ4")
+            print(f"  {be}/{fam}: PASS for {', '.join(groups['recipe'])} -> continue to RQ2-RQ4")
         for be, fam in sorted(set(map(tuple, gating[keys].values)) - passed_keys):
             print(f"  {be}/{fam}: FAIL -> report as a negative result")
 
     os.makedirs("results", exist_ok=True)
     with open("results/spread_summary.json", "w") as f:
-        json.dump({"spread": spread.to_dict(orient="records"), "rq3": rq3.to_dict(orient="records")},
+        json.dump({"spread": spread.to_dict(orient="records"), "regime_breakdown": breakdown.to_dict(orient="records"),
+                   "rq3": rq3.to_dict(orient="records")},
                   f, indent=2, default=str)
     rq3_rows.to_csv("results/rq3_detail.csv", index=False)
     print("\nwrote results/spread_summary.json and results/rq3_detail.csv")

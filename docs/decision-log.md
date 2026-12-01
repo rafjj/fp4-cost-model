@@ -2031,6 +2031,25 @@ either way.
   writes it or a conversion kernel is needed and timed. Changing it touches
   the reference, the quantizer, the GEMM and the tests, and changes what we
   measure. Decide before the CUTLASS backend (RQ5).
+  **Feasibility check, 2026-12-01** (`scripts/check_swizzle.py`,
+  `results/logs/check_swizzle.log`/`.csv`; not sweep data). Swizzled scale
+  loads in the Triton GEMM, two ways: per-element addresses (SW=1, any tile) and
+  whole 512 B atoms un-swizzled with reshape/permute (SW=2, 128-row tiles with
+  whole atoms only). 6 configs x 5 shapes x 2 recipes, 30 interleaved reps,
+  CUPTI, clean flush.
+  - Native path kept everywhere (block_scale mma in PTX, `OMMA.SF` in SASS);
+    every output bit-identical to the row-major kernel; swizzle round-trips
+    exactly.
+  - Per config, mixed: the row-major kernel's weak mid/small tiles get much
+    faster on big shapes (0.50-0.78x time); 128x128 tiles change by
+    -11% to +17%. MXFP4 128x128 BLOCK_K = 128 is slower with SW=2 (1.47-1.68x)
+    and SW=1 (1.10-1.17x), while NVFP4 gains with SW=2 (0.89-0.98x).
+  - Best of the 6 configs per shape: prefill shapes 14-19% faster with a
+    different winning config (m128_n64 or m64_n128 instead of m128_n128);
+    decode MXFP4 2-3% slower, NVFP4 decode 2-5% faster.
+  - So the layout changes which config wins: it must be decided before the
+    GEMM sweep, not only before CUTLASS. The quantizer's store side was not
+    tested.
 - **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
   CUDA timing data.
 - **Day-to-day reproducibility.** The reps study measured noise within one

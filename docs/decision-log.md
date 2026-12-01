@@ -69,6 +69,7 @@ exists, and every change is recorded here.
 | D39 | 2026-12-01 | D38 revisit: user accepts ~8.4 h for the full GEMM sweep (both recipes), 10 h ceiling; full cross kept; six options to cut time logged, none built | decided |
 | D40 | 2026-12-01 | One "within 5%": RQ4 uses RQ2's share criterion (>= 80% of Llama shapes within 5%) over every k in 1..64; both RQs scored on the Llama set, stress shapes on the side; rq4_verdict has 5 explicit outcomes; median is a diagnostic | done |
 | D41 | 2026-12-01 | Scale layout as a measured knob (GEMM row/swz/swz_atom: 2080/2116 configs; quantizer row/swz); overnight GEMM sweep under the user's 21 h budget rule (next recipe only if time left > 1.2 x estimate); replaces D39's 10 h ceiling | built |
+| D42 | 2026-12-01 | RQ5 defined (transfer across backends over common physics features; within-phase spread rho as a secondary criterion); RQ4/RQ5 count calibration shapes N_cal separately from the selection budget k; one transfer_verdict over N_cal | built |
 
 ---
 
@@ -2025,6 +2026,141 @@ user says.
 
 ---
 
+### D42. RQ5 defined; RQ4 and RQ5 count calibration shapes, not k
+
+**In short.** RQ5 asks whether cost models transfer across kernel
+implementations on the same GPU. The user drafted it; it was reworked in
+review.
+- Transfer is defined over backend-agnostic features.
+- RQ4 and RQ5 separate the two kinds of measurement on the target (user's
+  proposal):
+  - **N_cal**, calibration shapes: the one-time cost of porting the model;
+  - **k**, the per-shape selection budget, held at RQ2's k <= 4.
+- Both RQs use one verdict over N_cal. D40's verdict over k becomes a
+  diagnostic.
+- Spread similarity, part (a), is a secondary structural criterion,
+  measured within phase.
+
+**User's draft:**
+- (a) Do high-spread Triton shapes stay config-sensitive in CUTLASS/CUDA?
+- (b) Does gbdt_phys or gbdt_eff pretrained on Triton, fine-tuned on k <= 4
+  target measurements, reach >= 75% of held-out Llama shapes within 5%, with
+  lower median regret than a model trained on those k only?
+- (a) passes if Spearman rho of per-shape spread >= 0.60, reported with the
+  gate-passing overlap.
+
+**Critique and what changed:**
+1. **No shared inputs.** Triton's knobs (BLOCK_*, GROUP_M, warps, stages,
+   EVICT, LAYOUT) are not CUTLASS's (tile, stages, schedules,
+   rasterization, split-K). A model on raw `cfg_*` columns cannot score a
+   CUTLASS config. Transfer is now defined over `common_features`:
+   - shape, context, output tile (M, N, K);
+   - G, waves, tail, wave efficiency, CTAs per SM, registers, shared memory,
+     threads;
+   - bytes per CTA, scale bytes per row, roofline.
+   
+   Backend-specific knobs are excluded. Whatever a CUTLASS schedule does that
+   these columns don't describe is invisible to transfer; that is part of what
+   RQ5 measures.
+2. **k did two jobs** (fitting and selection). This is the same ambiguity as
+   RQ4's open question. **User's resolution:** separate N_cal, the
+   calibration shapes (one-time porting cost), from k, the per-shape
+   selection budget (k <= RQ2_K = 4). Added in review:
+   - **A calibration shape is fully swept** on the target (every config). Cost
+     in measurements = N_cal x the target's space size.
+   - **Random draws:** N_cal shapes are drawn at random from the fold's
+     training shapes, 10 seeds per N_cal; shares are averaged over seeds,
+     with min and max reported. A single draw at small N_cal depends on
+     whether it landed on decode or prefill.
+   - **Test shapes are excluded from the source** in the primary result (a
+     test shape is new to both backends). Including them is a robustness
+     option (`source_includes_test`).
+   - **N_cal = 0 is reported:** zero-shot transfer, the Triton model on the
+     target untouched. Scratch has no N_cal = 0 point.
+3. **"Scratch on those k" was a straw man:** a GBDT on 4 points is close to
+   random. Scratch is now the same model kind fit on the same N_cal
+   calibration shapes, so the comparison runs along the N_cal axis, as in
+   RQ4.
+4. **Thresholds.** 75% would have diverged from the 80% D40 just set for
+   RQ2 and RQ4: RQ5_SHARE = RQ2_SHARE. The comparison on median regret (made
+   a diagnostic in D40, with a strict `<` and no noise allowance) is replaced
+   by the N_cal comparison. **Transfer must also beat random-at-k and the
+   static default** at its N_cal; otherwise it counts as not reached. CUTLASS
+   spaces are small, so random-4 may already land within 5% often (ceiling
+   effect), and the write-up states each space's size.
+5. **The rho criterion:**
+   - Spread differs between decode and prefill in any backend, so an overall
+     rho can be high for that reason alone. rho is computed overall and
+     **within phase** (percentile ranks inside decode M <= 64 and prefill;
+     phase rather than L2 regime, whose labels mislead at decode, D37).
+   - With 40 shapes an observed 0.6 has a 95% interval of about 0.35-0.77. A
+     bootstrap interval (shapes resampled within phase) is reported.
+   - **(a) passes if the within-phase interval's lower bound is >= 0.60.**
+     This is the stricter of the two options offered; the other was
+     descriptive only. The user can switch it.
+   - Overlap = share of shapes with Triton spread >= 1.15 (the gate's median
+     threshold, applied per shape) that also reach it on the target.
+6. **Combination and scope:**
+   - `rq5_verdict` reports both parts, `<transfer outcome>+structure` or
+     `+no_structure`, never collapsed into one bit.
+   - GEMM first.
+   - CUTLASS and the hand-written CUDA backend are separate verdicts, never
+     pooled. CUDA's knobs will likely resemble Triton's, so transfer should be
+     easier there.
+   - Primary source data: Triton's `swz` rows, the layout CUTLASS reads; all
+     rows, with layout as a feature, is the robustness check.
+
+**RQ4 changes with it** (the open question on "measurements" closes):
+- RQ4's measurements are calibration shapes on the new card, at k <= 4.
+- The verdict runs over N_cal (0 up to a training fold's shape count, about
+  32 Llama shapes at 5 folds, if the target is swept on the Llama set).
+- D40's k-grid machinery (`measurements_to_within`, k = 1..64) stays as a
+  diagnostic. D40's criterion (80% within 5%, Llama scoring, five outcomes)
+  carries over unchanged.
+
+**Built:**
+- `analysis.py`:
+  - `RQ5_REGRET`, `RQ5_SHARE`, `RQ5_K` (= RQ2's), `RQ5_RHO = 0.60`,
+    `RQ5_DECODE_MAX_M = 64`;
+  - **`transfer_verdict(n_transfer, n_scratch, n_max)`**: D40's table over any
+    count, with n_transfer = 0 allowed (zero-shot) and scratch >= 1.
+    "Transfer only" passes if n_t <= 0.5 x (n_max + 1). `rq4_verdict` stays
+    as the k form (1..64), now a diagnostic.
+  - `rq5_sensitivity`: rho overall and within phase, bootstrap intervals,
+    overlap, `structure_pass`;
+  - `rq5_verdict`.
+- `models.py`:
+  - `common_features`; tile columns are `tile_m/n/k` or `cfg_BLOCK_*`, so a
+    CUTLASS backend can provide either. Optional `ctx_backend`.
+  - `GBDT(..., features="common")`.
+  - **`evaluate_transfer`**: per fold, the source model is fit once (common
+    features, test shapes excluded). Per N_cal and seed:
+    - transfer = source prediction + a residual GBDT on the calibration rows
+      (fine-tuning without refitting on the source each time);
+    - scratch = the same GBDT kind on the calibration rows;
+    - static from the calibration shapes; nested random-at-k.
+    
+    Results are scored on the Llama set and averaged over seeds.
+  - `calibration_to_within`, `transfer_result` (applies the beat-the-baselines
+    rule, then `transfer_verdict`).
+- Tests (315 passed, 2 skipped, `results/logs/pytest_d42.log`): `tests/test_transfer.py`:
+  - verdicts, including zero-shot and the n_max edges;
+  - common features with no `cfg_*` and the same result from `tile_*`
+    columns;
+  - calibration/test disjointness and no scratch at N_cal = 0;
+  - the baselines rule; rho = 1 for identical backends.
+
+**Choices made in building, open to revision:**
+- **Fine-tuning is a residual GBDT on the source model's log-time
+  predictions** (100 iterations, 15 leaves). Pooled training (source +
+  calibration with `ctx_backend`) would refit on the full source for every
+  (N_cal, seed), about 1000x the cost.
+- The full N_cal grid is the default (every value, as D40 chose for k).
+
+**Status.** Built; nothing measured (no CUTLASS or CUDA data exists).
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -2143,19 +2279,16 @@ user says.
   rankings change); user chose layout as a knob on every config and a 21 h
   budget rule for the overnight sweep. Built, with the quantizer side and a
   budget driver; quantizer feasibility: layout near-neutral.
+- RQ5 (D42): user drafted it, critiqued (no shared knobs, k doing two jobs,
+  straw-man scratch, 75% vs 80%, between-phase rho); user split N_cal from k,
+  which also settles RQ4's "measurements". Built transfer evaluation and
+  verdicts; nothing measured yet.
   Tests: 243 passed, 2 skipped (`results/logs/pytest_d38.log`).
 
 ---
 
 ## Open questions
 
-- **What "measurements" means in RQ4** (D40). Selection budget (top-k picks
-  timed on the new card, what `evaluate()` measures) or fitting data (k timings
-  on the new card used to adapt the model, the plan's wording). Settle when
-  the RQ4 script is written.
-
-- **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
-  CUDA timing data.
 - **Day-to-day reproducibility.** The reps study measured noise within one
   run. Re-time a few shapes on another day to see how much medians move
   between runs (matters for RQ4, where cards are measured on different days).

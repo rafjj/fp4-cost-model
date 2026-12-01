@@ -40,8 +40,8 @@ from scipy.stats import kendalltau
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
 
-from fp4cost.analysis import (GATE_SET, RQ2_REGRET, RQ2_ROBUSTNESS_SPLIT, RQ2_SPLIT, RQ4_K_MAX, RQ4_REGRET, RQ4_SHARE,
-                              apply_clock_rule, shape_set, static_ranking)
+from fp4cost.analysis import (GATE_SET, RQ2_K, RQ2_REGRET, RQ2_ROBUSTNESS_SPLIT, RQ2_SPLIT, RQ4_K_MAX, RQ4_REGRET,
+                              RQ4_SHARE, apply_clock_rule, shape_set, static_ranking)
 from fp4cost.features import device_peaks
 from fp4cost.reference import GROUP_SIZE
 
@@ -127,6 +127,45 @@ def physics_features(df: pd.DataFrame) -> pd.DataFrame:
     return f
 
 
+# Output-tile columns every backend can provide (D42): Triton's BLOCK_* map onto them; a CUTLASS
+# or CUDA backend writes its tile shape under the same names (or as cfg_BLOCK_*).
+TILE_COLS = {"tile_m": "cfg_BLOCK_M", "tile_n": "cfg_BLOCK_N", "tile_k": "cfg_BLOCK_K"}
+COMMON_PHYSICS = ["G", "waves", "tail_ctas", "bytes", "flops"]
+COMMON_RATIOS = ["tail_util", "wave_eff", "occ_ctas_per_sm", "n_regs", "shared_bytes", "threads_per_cta"]
+
+
+def common_features(df: pd.DataFrame, with_backend: bool = False) -> pd.DataFrame:
+    """Backend-agnostic features for cross-implementation transfer (RQ5, D42): shape, context,
+    output tile (M, N, K), wave/occupancy/resource columns from the compiled kernel, bytes per CTA,
+    scale bytes per row and the roofline. No backend-specific knob (GROUP_M, EVICT, LAYOUT, a
+    CUTLASS schedule): a model trained on one backend can score any other's configs.
+    with_backend adds the backend as a categorical (pooled source + target training)."""
+    f = np.log2(df[_shape_cols(df)].astype(float).clip(lower=1)).add_prefix("log2_")
+    for c in CONTEXT_FEATURES:
+        if c in df.columns:
+            f[f"ctx_{c}"] = df[c].astype(str).astype("category")
+    for name, cfg_col in TILE_COLS.items():
+        col = df[name] if name in df.columns else df[cfg_col] if cfg_col in df.columns else None
+        if col is not None:
+            f[f"log2_{name}"] = np.log2(col.astype(float).clip(lower=1))
+    for c in COMMON_PHYSICS:
+        if c in df:
+            f[f"log2_{c}"] = np.log2(df[c].astype(float).clip(lower=1))
+    for c in COMMON_RATIOS:
+        if c in df:
+            f[c] = df[c].astype(float)
+    if "bytes" in df and "G" in df:
+        f["log2_bytes_per_cta"] = np.log2((df["bytes"] / df["G"].clip(lower=1)).clip(lower=1))
+    if "log2_tile_k" in f and "recipe" in df:
+        group = df["recipe"].astype(str).str.split("-").str[0].map(GROUP_SIZE)
+        f["log2_scale_bytes_per_row"] = np.log2((2 ** f["log2_tile_k"] / group).clip(lower=1))
+    if "bytes" in df and "flops" in df:
+        f = f.join(roofline_features(df))
+    if with_backend:
+        f["ctx_backend"] = df["backend"].astype(str).astype("category")
+    return f
+
+
 def scale_bytes_per_row(df: pd.DataFrame) -> pd.Series:
     """Bytes of block scales per row that one CTA stores (quantizer) or loads per K step (GEMM):
     BLOCK_K / group, one byte per group for both formats. With the row-major [rows, K/group]
@@ -168,14 +207,20 @@ class GBDT:
     cannot extrapolate past the training range; with "eff" only the efficiency has to stay in range.
     """
 
-    def __init__(self, physics: bool, seed: int = 0, target: str = "time"):
+    def __init__(self, physics: bool, seed: int = 0, target: str = "time", features: str | None = None,
+                 max_iter: int = 400):
         assert target in ("time", "eff")
         assert physics or target == "time", "the efficiency target needs the roofline (physics) columns"
         self.physics, self.target = physics, target
-        self.m = HistGradientBoostingRegressor(max_iter=400, learning_rate=0.05, max_leaf_nodes=31, random_state=seed,
-                                               categorical_features="from_dtype")
+        # features: None = base or physics (from `physics`); "common" = common_features (RQ5, D42)
+        assert features in (None, "common")
+        self.features = features
+        self.m = HistGradientBoostingRegressor(max_iter=max_iter, learning_rate=0.05, max_leaf_nodes=31,
+                                               random_state=seed, categorical_features="from_dtype")
 
     def _x(self, df):
+        if self.features == "common":
+            return common_features(df)
         return (physics_features if self.physics else base_features)(df)
 
     def _offset(self, df):
@@ -447,9 +492,164 @@ def _evaluate_split(df, split, budgets, folds, seed, within, score_set=GATE_SET)
 RQ4_BUDGETS = tuple(range(1, RQ4_K_MAX + 1))
 
 
+# --------------------------------------------------------------------------- #
+# Transfer with calibration shapes (RQ4 across GPUs, RQ5 across backends; decision D42)
+# --------------------------------------------------------------------------- #
+TRANSFER_METHODS = {"gbdt_phys": "time", "gbdt_eff": "eff"}
+
+
+def _key(df):
+    return df[_shape_cols(df)].astype(str).agg("x".join, axis=1)
+
+
+def evaluate_transfer(source: pd.DataFrame, target: pd.DataFrame, n_cal=None, budgets=(1, 2, 3, 4),
+                      folds: int = 5, seeds: int = 10, seed: int = 0, within: float = RQ2_REGRET,
+                      score_set: str | None = GATE_SET, source_includes_test: bool = False,
+                      calib_iter: int = 100, verbose: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Transfer from `source` (another backend or GPU) to `target`, with N_cal calibration shapes.
+
+    The target's shapes are split with GroupKFold (one group per shape). Per fold:
+      * the source model (common_features, so it can score any backend's configs) is fit once on
+        the source data, without the fold's test shapes unless source_includes_test;
+      * for each N_cal in n_cal and each of `seeds` random draws, N_cal shapes are drawn from the
+        fold's training shapes and fully swept (every target config) as calibration data:
+          transfer = source model + a residual GBDT fit on the calibration rows
+                     (N_cal = 0: the source model alone, zero-shot);
+          scratch  = a GBDT of the same kind fit on the calibration rows only (N_cal >= 1);
+          static   = the calibration shapes' static default (N_cal >= 1);
+          random   = the first k of one random order per test shape (independent of N_cal);
+      * every test shape is scored at each selection budget k (nested picks, as evaluate()).
+    Scored shapes: the Llama set by default (as evaluate(), D40).
+
+    Returns (table, records). table: one row per (method, arm, n_cal, k) with share_within
+    averaged over seeds (share_within; min and max over seeds alongside) and regret median/p90 over
+    every (seed, shape). records: one row per (method, arm, n_cal, seed, k, shape).
+    """
+    src = apply_clock_rule(source)
+    src = src[src["status"] == "ok"].reset_index(drop=True)
+    tgt = apply_clock_rule(target)
+    tgt = tgt[tgt["status"] == "ok"].reset_index(drop=True)
+    if context_ids(tgt).nunique() != 1:
+        raise ValueError("evaluate_transfer() takes one target context; split by recipe first")
+    guarded = _halves(tgt)
+    sel_col, score_col = ("median_a_us", "median_b_us") if guarded else ("median_us", "median_us")
+    tkey, skey = _key(tgt), _key(src)
+    shapes = tkey.unique()
+    max_train = len(shapes) - -(-len(shapes) // folds)
+    n_cal = list(range(0, max_train + 1)) if n_cal is None else sorted(set(n_cal))
+    if max(n_cal) > max_train:
+        raise ValueError(f"n_cal up to {max(n_cal)} but a training fold has only {max_train} shapes")
+    sset = (tgt["shape_source"].map(shape_set) if (score_set is not None and "shape_source" in tgt.columns)
+            else pd.Series("all", index=tgt.index))
+    scored_on = score_set if (score_set is not None and "shape_source" in tgt.columns) else "all"
+    rng = np.random.default_rng(seed)
+    recs = []
+    splitter = GroupKFold(n_splits=folds)
+    for fi, (tr_idx, te_idx) in enumerate(splitter.split(tgt, groups=tkey)):
+        train_shapes = tkey.iloc[tr_idx].unique()
+        test = tgt.iloc[te_idx]
+        test_shapes = set(test.index.map(tkey))
+        s_fit = src if source_includes_test else src[~skey.isin(test_shapes)]
+        base = {m: GBDT(True, seed, target=t, features="common").fit(s_fit) for m, t in TRANSFER_METHODS.items()}
+        base_test = {m: pd.Series(b.predict(test), index=test.index) for m, b in base.items()}
+        groups = list(test.groupby(test.index.map(tkey)))
+        perms = {sid: rng.permutation(len(g)) for sid, g in groups}
+        for n in n_cal:
+            for sd in range(seeds if n > 0 else 1):
+                cal_shapes = rng.choice(train_shapes, size=n, replace=False) if n else []
+                cal = tgt[tkey.isin(set(cal_shapes))]
+                preds = {}
+                for m, t in TRANSFER_METHODS.items():
+                    p = base_test[m]
+                    if n:
+                        resid = np.log(cal["median_us"].to_numpy()) - base[m].predict(cal)
+                        r = HistGradientBoostingRegressor(max_iter=calib_iter, learning_rate=0.05, max_leaf_nodes=15,
+                                                          random_state=seed, categorical_features="from_dtype")
+                        r.fit(common_features(cal), resid)
+                        p = p + r.predict(common_features(test))
+                        sc = GBDT(True, seed, target=t, features="common", max_iter=calib_iter).fit(cal)
+                        preds[(m, "scratch")] = pd.Series(sc.predict(test), index=test.index)
+                    preds[(m, "transfer")] = p
+                order = static_order(cal) if n else []
+                for sid, g in groups:
+                    t_sel, t_score = g[sel_col].to_numpy(), g[score_col].to_numpy()
+                    cfgs = g["config"].to_numpy()
+                    fb = next((c for c in order if c in set(cfgs)), None)
+                    st_idx = np.flatnonzero(cfgs == fb)[:1]
+                    ranked = {k2: np.argsort(v.loc[g.index].to_numpy(), kind="stable") for k2, v in preds.items()}
+                    for k in budgets:
+                        base_rec = {"n_cal": n, "seed": sd, "k": k, "shape": sid, "fold": fi,
+                                    "shape_set": sset.loc[g.index[0]]}
+                        recs.append({**base_rec, "method": "random", "arm": "baseline",
+                                     "regret": picked_regret(t_sel, t_score, perms[sid][:k])})
+                        if n:
+                            recs.append({**base_rec, "method": "static", "arm": "baseline",
+                                         "regret": picked_regret(t_sel, t_score, st_idx)})
+                        for (m, arm), rk in ranked.items():
+                            recs.append({**base_rec, "method": m, "arm": arm,
+                                         "regret": picked_regret(t_sel, t_score, rk[:k])})
+        if verbose:
+            print(f"fold {fi + 1}/{folds} done")
+    r = pd.DataFrame(recs)
+    r["scored"] = r["shape_set"] == scored_on
+    keys = ["method", "arm", "n_cal", "k"]
+    per_seed = (r[r["scored"]].groupby(keys + ["seed"])["regret"]
+                .agg(share=lambda v: (v <= within).mean()).reset_index())
+    out = per_seed.groupby(keys)["share"].agg(share_within="mean", share_min="min", share_max="max").reset_index()
+    reg = r[r["scored"]].groupby(keys)["regret"].agg(
+        regret_median="median", regret_p90=lambda v: v.quantile(0.9),
+        n_shapes=lambda v: int(v.size)).reset_index()
+    out = out.merge(reg, on=keys)
+    out["within"], out["scored_on"], out["noise_guarded"] = within, scored_on, guarded
+    out["n_cal_max"] = max_train
+    return out, r
+
+
+def calibration_to_within(ev: pd.DataFrame, share: float = RQ4_SHARE, k_max: int = RQ2_K) -> pd.DataFrame:
+    """Per (method, arm): the smallest N_cal at which the seed-averaged share of scored shapes within
+    the threshold, at the best k <= k_max, is >= share (inf if none). The verdict input of RQ4 and
+    RQ5 (D42), with the shares of random-at-k and of the static default at that N_cal, which
+    transfer must also beat."""
+    e = ev[ev["k"] <= k_max]
+    best = e.groupby(["method", "arm", "n_cal"])["share_within"].max().reset_index()
+    rnd = best[best["method"] == "random"].set_index("n_cal")["share_within"]
+    stc = best[best["method"] == "static"].set_index("n_cal")["share_within"]
+    rows = []
+    for (m, arm), g in best[best["arm"] != "baseline"].groupby(["method", "arm"]):
+        g = g.sort_values("n_cal")
+        hit = g[g["share_within"] >= share]
+        n = float(hit["n_cal"].iloc[0]) if len(hit) else math.inf
+        at = hit.iloc[0] if len(hit) else None
+        rows.append({"method": m, "arm": arm, "n_cal": n,
+                     "share_at_n": at["share_within"] if at is not None else math.nan,
+                     "random_share": float(rnd.max()) if len(rnd) else math.nan,
+                     "static_share_at_n": float(stc.get(int(n), math.nan)) if at is not None else math.nan})
+    out = pd.DataFrame(rows)
+    out["n_cal_max"] = int(ev["n_cal_max"].iloc[0])
+    return out
+
+
+def transfer_result(ev: pd.DataFrame, method: str, share: float = RQ4_SHARE, k_max: int = RQ2_K) -> dict:
+    """transfer_verdict for one method from evaluate_transfer() output. A transfer that reaches the
+    criterion but does not beat both random-at-k and the static default (at its N_cal; static has
+    no N_cal = 0 point) counts as not reached."""
+    from fp4cost.analysis import transfer_verdict
+    c = calibration_to_within(ev, share, k_max).set_index(["method", "arm"])
+    t, sc = c.loc[(method, "transfer")], c.loc[(method, "scratch")]
+    n_t = t["n_cal"]
+    beats = (not math.isinf(n_t) and t["share_at_n"] > t["random_share"]
+             and (math.isnan(t["static_share_at_n"]) or t["share_at_n"] > t["static_share_at_n"]))
+    if not math.isinf(n_t) and not beats:
+        n_t = math.inf
+    verdict = transfer_verdict(n_t, sc["n_cal"], int(c["n_cal_max"].iloc[0]))
+    return {"method": method, "n_cal_transfer": t["n_cal"], "n_cal_scratch": sc["n_cal"],
+            "beats_baselines": bool(beats), "verdict": verdict, "n_cal_max": int(c["n_cal_max"].iloc[0])}
+
+
 def measurements_to_within(df_eval: pd.DataFrame, target: float = RQ4_REGRET, share: float = RQ4_SHARE,
                            split: str = RQ2_SPLIT) -> pd.DataFrame:
-    """Per method, the smallest budget k at which at least `share` of the scored held-out shapes
+    """A diagnostic since D42 (the RQ4/RQ5 verdict runs over calibration shapes: calibration_to_within).
+    Per method, the smallest budget k at which at least `share` of the scored held-out shapes
     have regret <= `target` (decision D40: the same criterion as RQ2), inf if no k in the grid
     reaches it. evaluate() must have run with within=target on every k from 1 to RQ4_K_MAX
     (budgets=RQ4_BUDGETS): a coarse grid can't resolve the ratio rq4_verdict tests.

@@ -249,9 +249,12 @@ real data. Its numbers say nothing about the 5060 Ti.
 measurements on a new GPU reach within 5% of the oracle, compared with starting
 from scratch. The first thing to cut if the schedule slips. "Within 5%" is
 RQ2's criterion (decision D40): at least 80% of the held-out Llama shapes
-within 5%, at the smallest k from 1 to 64 (`measurements_to_within` on
-`evaluate(..., budgets=RQ4_BUDGETS)`). `rq4_verdict` returns pass, fail,
-inconclusive, not_reached or no_room; median regret is a diagnostic only.
+within 5% at k <= 4. The measurements counted are calibration shapes on the
+new card (decision D42): N_cal shapes fully swept, separate from the per-shape
+selection budget k. `models.evaluate_transfer` runs the transfer and scratch
+arms over N_cal; `transfer_result` / `transfer_verdict` return pass, fail,
+inconclusive, not_reached or no_room. Median regret and the curve over k are
+diagnostics.
 
 ### Week 12: write-up
 
@@ -290,12 +293,22 @@ Shared plan:
 4. **GEMM first** (family C, MXFP4 then NVFP4), following the plan's depth-first
    order, then the quantizers (families A/B).
 
-**New research question (RQ5, draft):** does what we learn about one backend
-transfer to the others? For example, a cost model fit on Triton configs
-reaching near-oracle CUTLASS/CUDA configs with few measurements, and whether the
-same shapes are config-sensitive on every backend. The exact wording and
-success criterion (`RQ5_*` in `fp4cost/analysis.py`) must be fixed **before any
-CUTLASS or CUDA timing data**.
+**RQ5 (decision D42):** do physics- and wave-aware cost models transfer across
+kernel implementations on the same GPU? Source = the Triton sweep, target =
+CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
+- (b) Transfer, primary: the RQ4 setup with "card" replaced by "backend".
+  Models use backend-agnostic features only (`models.common_features`: shape,
+  output tile, waves, occupancy, resources, bytes, roofline). Transfer = the
+  Triton model plus a residual fit on N_cal calibration shapes. Scratch = the
+  same model kind fit on those shapes only. Verdict on the smallest N_cal
+  reaching RQ2's criterion; transfer must also beat random-at-k and the static
+  default.
+- (b) also has a zero-shot point: N_cal = 0.
+- (a) Structure, secondary: Spearman rho of per-shape spread between the two
+  backends, overall and within phase (decode M <= 64 / prefill), with a
+  bootstrap interval. It passes if the within-phase lower bound is >= 0.6
+  (`rq5_sensitivity`).
+- `rq5_verdict` reports both parts together, e.g. `pass+no_structure`.
 
 ## Known caveats and open decisions
 
@@ -340,7 +353,7 @@ CUTLASS or CUDA timing data**.
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
 - [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers
 - [ ] `cuda` backend (hand-written), off the critical path
-- [ ] RQ5 wording and success criterion, fixed before CUTLASS/CUDA timing data
+- [x] RQ5 wording and success criterion, fixed before CUTLASS/CUDA timing data (decision D42)
 - [ ] tritonBLAS-style analytic baseline (k = 0) and a WaveTune-style piecewise bilinear model (week 6-9)
 - [ ] Decision latency metric and autotuning cost in GPU-seconds (week 6-9)
 - [ ] Column-wise (transposed) quantizer output for Wgrad, and the tensor-amax pass for NVFP4

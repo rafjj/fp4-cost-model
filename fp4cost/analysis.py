@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pandas as pd
 
 GATE_MEDIAN = 1.15
@@ -65,10 +66,28 @@ RQ3_SHARE = 0.20
 #      on a new card with at most RQ4_MAX_FRACTION of the measurements needed from scratch.
 #      "Reaches within" is RQ2's criterion (decision D40): at least RQ4_SHARE of the held-out
 #      Llama shapes within RQ4_REGRET, at the smallest k in 1..RQ4_K_MAX (every k tested).
+#      D42: the measurements counted are calibration shapes on the new card (N_cal, each swept
+#      over the full config space), at the RQ2 selection budget k <= RQ2_K: the verdict compares
+#      the smallest N_cal at which transfer and scratch reach the criterion (transfer_verdict).
+#      The curve over the selection budget k (1..RQ4_K_MAX, D40) is a diagnostic.
 RQ4_REGRET = 0.05
 RQ4_MAX_FRACTION = 0.5
 RQ4_SHARE = RQ2_SHARE
 RQ4_K_MAX = 64
+# RQ5 (D42): do cost models transfer across kernel implementations on the same GPU?
+#   (b) transfer, primary: source = Triton sweep data, target = CUTLASS or the hand-written CUDA
+#       backend (separate verdicts, never pooled), GEMM first. Same criterion and verdict as RQ4,
+#       with "card" replaced by "backend": >= RQ5_SHARE of held-out Llama shapes within RQ5_REGRET
+#       at k <= RQ5_K, smallest N_cal for transfer vs scratch, and transfer must also beat
+#       random-at-k and the static default at its N_cal.
+#   (a) structure, secondary: Spearman rho of per-shape spread (static / oracle) between source
+#       and target on the Llama shapes, overall and within phase (decode M <= 64, prefill), with
+#       a bootstrap interval; passes if the within-phase interval's lower bound is >= RQ5_RHO.
+RQ5_REGRET = RQ2_REGRET
+RQ5_SHARE = RQ2_SHARE
+RQ5_K = RQ2_K
+RQ5_RHO = 0.60
+RQ5_DECODE_MAX_M = 64
 
 # Clock rule (plan: "drop runs where clocks fall below a set threshold"), fixed before data.
 # A shape's timing block (all its configs, timed together) is invalid if, during its timed
@@ -443,27 +462,104 @@ def rq3_table(df: pd.DataFrame, detail: pd.DataFrame | None = None) -> pd.DataFr
 
 
 RQ4_OUTCOMES = ("pass", "fail", "inconclusive", "not_reached", "no_room")
+TRANSFER_OUTCOMES = RQ4_OUTCOMES
 
 
-def rq4_verdict(k_transfer: float, k_scratch: float, k_max: int = RQ4_K_MAX) -> str:
-    """RQ4 for one method (decision D40). k_* are from models.measurements_to_within(): the
-    smallest k in 1..k_max reaching the RQ2 criterion on the new card, inf if none does.
+def transfer_verdict(n_transfer: float, n_scratch: float, n_max: int, min_transfer: int = 0) -> str:
+    """RQ4 and RQ5 (decisions D40, D42). n_* = the smallest measurement count on the target
+    (calibration shapes N_cal, or the selection budget k for the D40 diagnostic) at which a method
+    reaches the criterion, inf if no value up to n_max does. Transfer may reach it with nothing
+    measured on the target (n_transfer = min_transfer = 0, zero-shot); scratch needs >= 1.
 
-      both reached        pass if k_transfer <= RQ4_MAX_FRACTION * k_scratch, else fail
-                          (no_room if both are 1: scratch needs one measurement, nothing to save)
-      transfer only       scratch needs > k_max, so pass if k_transfer <= RQ4_MAX_FRACTION * (k_max + 1)
+      both reached        pass if n_transfer <= RQ4_MAX_FRACTION * n_scratch, else fail
+                          (no_room if both are 1: scratch needs one, nothing to save)
+      transfer only       scratch needs > n_max, so pass if n_transfer <= RQ4_MAX_FRACTION * (n_max + 1)
                           (the ratio is then proven <= the limit), else inconclusive
       scratch only        fail
       neither             not_reached (not a pass)
     """
-    for name, k in (("k_transfer", k_transfer), ("k_scratch", k_scratch)):
-        if not (math.isinf(k) or (k == int(k) and 1 <= k <= k_max)):
-            raise ValueError(f"{name}={k}: must be an integer in 1..{k_max} or inf")
-    t_ok, s_ok = not math.isinf(k_transfer), not math.isinf(k_scratch)
+    for name, n, lo in (("n_transfer", n_transfer, min_transfer), ("n_scratch", n_scratch, 1)):
+        if not (math.isinf(n) or (n == int(n) and lo <= n <= n_max)):
+            raise ValueError(f"{name}={n}: must be an integer in {lo}..{n_max} or inf")
+    t_ok, s_ok = not math.isinf(n_transfer), not math.isinf(n_scratch)
     if not t_ok:
         return "fail" if s_ok else "not_reached"
     if not s_ok:
-        return "pass" if k_transfer <= RQ4_MAX_FRACTION * (k_max + 1) else "inconclusive"
-    if k_scratch == 1 and k_transfer == 1:
+        return "pass" if n_transfer <= RQ4_MAX_FRACTION * (n_max + 1) else "inconclusive"
+    if n_scratch == 1 and n_transfer == 1:
         return "no_room"
-    return "pass" if k_transfer <= RQ4_MAX_FRACTION * k_scratch else "fail"
+    return "pass" if n_transfer <= RQ4_MAX_FRACTION * n_scratch else "fail"
+
+
+def rq4_verdict(k_transfer: float, k_scratch: float, k_max: int = RQ4_K_MAX) -> str:
+    """The D40 form, over the selection budget k (1..k_max): a diagnostic since D42, which moved
+    the verdict to calibration shapes (transfer_verdict over N_cal)."""
+    return transfer_verdict(k_transfer, k_scratch, k_max, min_transfer=1)
+
+
+def _phase(m) -> str:
+    return "decode" if int(m) <= RQ5_DECODE_MAX_M else "prefill"
+
+
+def _within_phase_ranks(v: pd.Series, phase: pd.Series) -> pd.Series:
+    """Percentile rank inside each phase: removes the between-phase difference in spread."""
+    return v.groupby(phase).rank(pct=True)
+
+
+def rq5_sensitivity(source: pd.DataFrame, target: pd.DataFrame, n_boot: int = 2000, seed: int = 0,
+                    clock_rule: bool = True) -> dict:
+    """RQ5 (a): does a shape's config spread in the source backend predict it in the target?
+
+    Per Llama shape and backend, spread = static / oracle time, each backend scored against its
+    own static default (the gate's rule, split-half guarded when available). One (family, recipe)
+    per call. Spearman rho overall, and within phase (decode M <= 64 / prefill) on within-phase
+    percentile ranks, so that "decode shapes spread more in both backends" alone cannot make rho
+    high. Bootstrap: shapes resampled within phase. overlap = share of the shapes with spread
+    >= GATE_MEDIAN in the source that also reach it in the target.
+    """
+    from scipy.stats import spearmanr
+    sp = {}
+    for name, d in (("source", source), ("target", target)):
+        d = _with_shape_set(apply_clock_rule(d, clock_rule))
+        d = d[(d["status"] == "ok") & (d["shape_set"] == GATE_SET)]
+        groups = d.groupby(["family", "recipe"]).ngroups
+        if groups != 1:
+            raise ValueError(f"{name}: rq5_sensitivity takes one (family, recipe), got {groups}")
+        sp[name] = _speedups(d)["speedup"]
+    j = pd.concat(sp, axis=1).dropna()
+    if len(j) < 4:
+        raise ValueError(f"only {len(j)} shapes have a spread in both backends")
+    m = pd.Series([s[0] if isinstance(s, tuple) else s for s in j.index], index=j.index)
+    phase = m.map(_phase)
+
+    def rhos(jj, ph):
+        overall = spearmanr(jj["source"], jj["target"]).statistic
+        within = spearmanr(_within_phase_ranks(jj["source"], ph), _within_phase_ranks(jj["target"], ph)).statistic
+        return overall, within
+
+    rho, rho_w = rhos(j, phase)
+    rng = np.random.default_rng(seed)
+    pos = {p: np.flatnonzero(phase.to_numpy() == p) for p in phase.unique()}
+    boot = []
+    for _ in range(n_boot):
+        idx = np.concatenate([rng.choice(ix, size=len(ix), replace=True) for ix in pos.values()])
+        jb, pb = j.iloc[idx].reset_index(drop=True), phase.iloc[idx].reset_index(drop=True)
+        if jb["source"].nunique() > 1 and jb["target"].nunique() > 1:
+            boot.append(rhos(jb, pb))
+    boot = np.array(boot)
+    lo, hi = np.nanquantile(boot, [0.025, 0.975], axis=0)
+    hot = j["source"] >= GATE_MEDIAN
+    return {"n_shapes": len(j), "n_decode": int((phase == "decode").sum()),
+            "rho": float(rho), "rho_ci": (float(lo[0]), float(hi[0])),
+            "rho_within_phase": float(rho_w), "rho_within_phase_ci": (float(lo[1]), float(hi[1])),
+            "overlap": float((j.loc[hot, "target"] >= GATE_MEDIAN).mean()) if hot.any() else float("nan"),
+            "n_source_above_gate": int(hot.sum()),
+            "structure_pass": bool(lo[1] >= RQ5_RHO)}
+
+
+def rq5_verdict(transfer: str, structure_pass: bool) -> str:
+    """RQ5 overall: the transfer outcome (TRANSFER_OUTCOMES) and whether the structure part
+    passed, reported together, never collapsed: e.g. "pass+structure", "fail+no_structure"."""
+    if transfer not in TRANSFER_OUTCOMES:
+        raise ValueError(f"transfer must be one of {TRANSFER_OUTCOMES}, got {transfer!r}")
+    return f"{transfer}+{'structure' if structure_pass else 'no_structure'}"

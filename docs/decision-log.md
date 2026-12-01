@@ -62,7 +62,8 @@ exists, and every change is recorded here.
 | D32 | 2026-11-26 | Sweep checks poison output buffers and cover every GEMM tile; `evaluate()` scores each (context, shape) separately | done `9f9ebab` |
 | D33 | 2026-12-01 | Clean L2 flush: read a never-written buffer >= 2x L2 instead of `zero_()`; verified with Nsight Compute | done `8e74de2` |
 | D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done `8e74de2` |
-| D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done |
+| D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done `55e404e` |
+| D36 | 2026-12-01 | EVICT: top-k from a pilot rejected; fixed, stratified, seeded subset of EVICT variants (or the full cross), fraction set from measured compile cost | decided, not built |
 
 ---
 
@@ -1446,6 +1447,75 @@ never changes the verdict.
 
 **Status.** Done.
 
+### D36. EVICT: a fixed subset, not top-k from a pilot
+
+**In short.** EVICT (D29) doubles the GEMM space, 510 to 1020 configs, mostly
+in compile time. The user proposed crossing it only with the top k configs of
+a short pilot pass per shape; discussing it, the user raised three problems
+and the proposal was dropped. Adopted instead: a fixed, deterministic
+undersampling of the EVICT half of the space. All 510 base configs are
+measured on every shape; the EVICT variants of a fixed, stratified, seeded
+subset of them (about a quarter) are added on every shape. The fraction, or
+keeping the full cross, is chosen from the compile time measured in the GEMM
+quick sweep.
+
+**Why not top-k from a pilot.**
+- **Selection bias and leakage in RQ2.** EVICT rows would exist only for
+  configs the pilot ranked near the top on that shape, so `EVICT = alb` becomes
+  a label for "good config" rather than a hardware effect, and the GBDT (EVICT
+  is categorical, D25) would learn it as such. On a held-out shape the pilot has
+  already run, so which configs have EVICT rows encodes the pilot's ranking of
+  that shape: information the model gets for free, which makes RQ2 regret too
+  optimistic. The oracle also misses any EVICT variant outside the top k.
+- **Non-linear interactions.** Top-k assumes EVICT shifts a config's time
+  without reordering configs, so base rank predicts EVICT rank. D29 already
+  contradicts it: at M = 2048 evict_first on B hurt because each B tile is
+  reused across the M-tiles of a GROUP_M group, which depends on BLOCK_M,
+  BLOCK_N and GROUP_M. A config mediocre without hints is the kind EVICT could
+  lift, and top-k never measures it. A recall check on a few shapes could not
+  rule this out over the whole space.
+- **Protocol complexity.** Two compile phases, a selection step inside each
+  shape, pilot state that must survive crash and resume (D28), a choice
+  between reusing the selection and re-running the pilot on re-time
+  (attempt 2), blocks of varying content, and special cases in the analysis
+  (gate on base only, a separate EVICT table, candidate rules for RQ2).
+- Also considered while discussing top-k: the pilot's samples must not be
+  scored (winner's curse) and EVICT variants must share the block of the base
+  configs (clock and thermal state); both solvable, but they add to the above.
+
+**The design.**
+- The base space (EVICT = none, 510 configs) is measured in full, as now.
+- EVICT variants: a fixed subset S of the base configs, chosen once from a
+  seed, before any GEMM data, and frozen in code like the gate thresholds.
+  Nothing measured influences it, and it is identical on every shape, recipe
+  and GPU, so RQ4 (the 5090) and RQ5 (CUTLASS) see the same config space.
+- Stratified over the knobs EVICT is expected to interact with: in each
+  (BLOCK_M, BLOCK_N, num_stages) cell, about a quarter of its configs, at least
+  one; BLOCK_K, GROUP_M and num_warps vary inside the cell. The base space has
+  48 such cells of 2 to 12 configs; a quarter per cell gives 128 EVICT
+  variants, 638 configs in all (37% fewer compiles than 1020).
+- In design terms: a fractional design with planned missingness. What is
+  missing is fixed in advance and independent of outcomes, so it creates no
+  selection bias.
+- One timing block per shape with base and EVICT configs shuffled together, as
+  now: no change to the timing protocol. A flag column (`evict_subset`) makes
+  the design explicit in the CSV.
+- Consequences, accepted: for the base configs outside S, the EVICT effect is
+  not measured; a model can only infer it by generalizing from S, which is
+  what RQ2 tests. If an unmeasured EVICT variant were the true per-shape best,
+  the oracle is slightly understated, which makes the gate conservative. The
+  gate, the static default and RQ2 work over everything measured, with no
+  special cases, because the space is the same on every shape.
+- Full cross remains the simplest option if the sweep is short enough: the
+  choice between it and the subset (and the subset's fraction) is made from
+  the compile time per config measured in the GEMM quick sweep, logged
+  before the full GEMM run.
+
+**Status.** Decided; not built. Pending: compile cost from the GEMM quick
+sweep, then the fraction (or full cross), then the code (`gemm_config_space`
+gains the subset, a stratified seeded sampler, the flag column, tests that
+the subset is deterministic and covers every cell).
+
 ---
 
 ## Steps taken
@@ -1541,6 +1611,10 @@ never changes the verdict.
 - Gate grouping decided (D35): pooled Llama shapes per (backend, family,
   recipe); regime breakdown always reported, descriptive only. Logged the
   protection limits of the thresholds and the token-grid dependence.
+- EVICT (D36): user proposed top-k from a pilot, then raised selection bias in
+  RQ2, EVICT x tile interactions and protocol complexity; dropped in favour of
+  a fixed, stratified, seeded subset of EVICT variants (or the full cross),
+  sized from the GEMM quick sweep's compile cost. Decided, not built.
 - Tests: 232 passed, 2 skipped (`results/logs/pytest_d33_d34.log`). Quantizer
   quick sweep smoke run with the new columns (`results/logs/smoke_d33_d34.log`).
 
@@ -1548,8 +1622,8 @@ never changes the verdict.
 
 ## Open questions
 
-- **EVICT doubles the GEMM space** (D29) on probes that showed no gain; crossing
-  it with a subset of configs would halve the cost.
+- **EVICT subset fraction or full cross** (D36). Decide from the compile time per
+  config in the GEMM quick sweep, before the full GEMM run.
 - **Chunking long timing blocks** (D34). Deferred: decide from
   `block_clock_first` / `block_clock_last` after the GEMM quick sweep.
 - **No decode-size GEMM shapes.** The Llama GEMM set starts at M = 128.

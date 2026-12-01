@@ -1783,7 +1783,14 @@ recipe: timing 145 min, checks 74, guards 21, compile 12.5):
 6. **NVML less often** (`nvml_every` > 1). Small saving; weakens the clock rule,
    which reads every sample. Not recommended.
 
-**Status.** Decided: full cross, ~8.4 h, 10 h ceiling. Options logged, not built.
+**Cooldown plateau: deferred too** (user, same day). The guard waiting out its
+45 s cap (D38) is not fixed now. It is option 2 above and is re-evaluated with
+the others only if the GEMM sweep hits the 10 h ceiling. Until then the guard
+stays as D34 built it; the time it wastes is already inside the ~8.4 h
+projection (guards ~21 min per recipe).
+
+**Status.** Decided: full cross, ~8.4 h, 10 h ceiling. Options logged, not
+built; all re-evaluated together if the ceiling is hit.
 
 ---
 
@@ -1904,9 +1911,6 @@ recipe: timing 145 min, checks 74, guards 21, compile 12.5):
 
 ## Open questions
 
-- **Cooldown guard can't reach its target when the idle equilibrium drifts**
-  (zero-RPM fans, D38): it waits the full 45 s cap. Consider stopping when the
-  temperature stops falling instead of at base + 5.
 - **"Within 5%" differs between RQ2 and RQ4.** RQ2 uses the share of shapes
   (Llama and stress shapes mixed); RQ4 uses the median regret.
 

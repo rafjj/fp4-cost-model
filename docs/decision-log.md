@@ -70,6 +70,7 @@ exists, and every change is recorded here.
 | D40 | 2026-12-01 | One "within 5%": RQ4 uses RQ2's share criterion (>= 80% of Llama shapes within 5%) over every k in 1..64; both RQs scored on the Llama set, stress shapes on the side; rq4_verdict has 5 explicit outcomes; median is a diagnostic | done |
 | D41 | 2026-12-01 | Scale layout as a measured knob (GEMM row/swz/swz_atom: 2080/2116 configs; quantizer row/swz); overnight GEMM sweep under the user's 21 h budget rule (next recipe only if time left > 1.2 x estimate); replaces D39's 10 h ceiling | built |
 | D42 | 2026-12-01 | RQ5 defined (transfer across backends over common physics features; within-phase spread rho as a secondary criterion); RQ4/RQ5 count calibration shapes N_cal separately from the selection budget k; one transfer_verdict over N_cal | built |
+| D43 | 2026-12-01 | Day-to-day reproducibility: fixed panel (oracle, static, 5 time quantiles x 3 quick shapes per family/recipe) re-timed on 2-3 other nights; verdict on within-run-ratio drift vs split-half noise and p90 <= 2.5% | built |
 
 ---
 
@@ -2161,6 +2162,84 @@ review.
 
 ---
 
+### D43. Day-to-day reproducibility: a small fixed panel, re-timed on other nights
+
+**In short.** The user's call: re-time a small fixed set a few times, on
+different nights at different hours, so the room temperature varies
+naturally. Never on a night the GEMM sweep runs. The original sweep counts
+as run 0.
+
+**Panel rule** (fixed now, applied once to the sweep data;
+`fp4cost/repro.py`):
+- Per (family, recipe) and quick shape (smallest, median and largest Llama
+  shape, `quick_shapes`), take:
+  - the shape's oracle config;
+  - the (family, recipe) static default (the gate's rule on the Llama set);
+  - the configs at the 10/25/50/75/90th percentiles of the shape's config
+    times.
+- Deduplicated, that is at most 7 configs per shape: about 3 x 7 per (family,
+  recipe), about 15 min per repeat.
+- `build` refuses to overwrite the panel, so every repeat times exactly the
+  same set.
+
+**What is compared**, on every pair of runs, per (shape, config):
+- **Raw drift:** |log t1/t2| of the medians. Reported, but the verdicts never
+  use absolute times.
+- **Ratio drift:** the same on t / t(oracle) within each run. Every verdict
+  (gate, RQ1-RQ5) is built on within-block ratios, so a shift that moves every
+  config equally (clocks, temperature) cancels there.
+- **Within-run noise:** |log ratio_a / ratio_b| from the split-half medians,
+  divided by sqrt(2). Each half has half the reps, so with no day effect two
+  halves disagree about sqrt(2) times more than two full runs.
+- **Oracle stability:** per run, whether the panel's fastest config is still
+  the oracle, and the fixed oracle's regret.
+
+**Verdict, fixed before the repeats** (`REPRO_*`; proposed by me, open to the
+user's revision): **ok** if both hold, otherwise **flag**:
+- median ratio drift <= 2 x median within-run noise (a change of night adds
+  little beyond noise);
+- p90 ratio drift <= 2.5%, half the 5% regret threshold, so a change of night
+  alone rarely moves a config across "within 5%".
+
+A flag doesn't stop anything. It goes in the write-up as a caveat on RQ4
+(cards measured on different days), with the measured drift as the floor on
+what RQ4 can resolve.
+
+**Built:**
+- `fp4cost/repro.py`: `build_panel`, `compare`, constants.
+- `scripts/repro_panel.py`:
+  - `build`, after the GEMM and quantizer sweeps;
+  - `run`: through the sweep itself (checks, cooldown, warm-up, clock rule,
+    30 reps), into `results/repro/run_<time>.csv`;
+  - `compare`.
+- Tests: `tests/test_repro.py`:
+  - the panel rule;
+  - a uniform 4% shift on a night moves raw times but leaves ratios unchanged;
+  - config-dependent 10% noise is flagged.
+
+**Smoke test** (`results/logs/repro_smoke.log`):
+- Setup: the panel built from the D41 quick sweeps (10 reps, 20 random
+  configs), re-timed 40 min later with 30 reps. 12 blocks, 78 configs.
+- The pipeline works end to end. Two bugs were fixed on the way: one run
+  CSV per family, since the column sets differ; and the filter on pooled
+  families with NaN shape columns.
+- Not a valid reproducibility test: the same day, and 10 vs 30 reps.
+- What it showed:
+  - the oracle was the same in every block;
+  - ratio drift median 1.1% and p90 5.3%, against 0.5% within-run, so it is
+    flagged;
+  - the drift comes mostly from GEMM qkv M = 512 (median 5%) and from
+    single configs on the µs-scale shapes (one GEMM M = 1 config 36%,
+    quantizer M = 1 up to 11%).
+  
+  With 10-rep medians this proves nothing, but if the real repeats show the
+  same pattern, the p90 bound will flag on µs kernels. Watch it.
+- Tests: 3 in `tests/test_repro.py`.
+
+**Status.** Built; repeats wait for the full sweeps.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -2269,6 +2348,7 @@ review.
   agreed with changes (M = 1 compiles separately from M % 16 == 0; both blocks
   stress CUPTI equally; new timing columns and a per-sample trace; quarantine;
   rules fixed before the run). Built `scripts/pilot_cost.py`; smoke test passed.
+  Tests: 243 passed, 2 skipped (`results/logs/pytest_d38.log`).
 - Pilot run (D38): no chunking, compile fine, attribution OK, timing 1.2x over
   the D36 limit. User accepted ~8.4 h with a 10 h ceiling (D39); time-cutting
   options logged.
@@ -2283,12 +2363,15 @@ review.
   straw-man scratch, 75% vs 80%, between-phase rho); user split N_cal from k,
   which also settles RQ4's "measurements". Built transfer evaluation and
   verdicts; nothing measured yet.
-  Tests: 243 passed, 2 skipped (`results/logs/pytest_d38.log`).
+- Day-to-day reproducibility (D43): user chose a small fixed panel re-timed
+  on different nights at different hours. Panel rule and verdict fixed;
+  script built.
 
 ---
 
 ## Open questions
 
-- **Day-to-day reproducibility.** The reps study measured noise within one
-  run. Re-time a few shapes on another day to see how much medians move
-  between runs (matters for RQ4, where cards are measured on different days).
+- None at the protocol level as of D43. Waiting on data: the overnight GEMM
+  sweep (D41), then the quantizer sweep, the repro repeats (D43), the
+  CUTLASS/CUDA backends (RQ5, D42).
+

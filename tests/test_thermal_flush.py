@@ -99,5 +99,26 @@ def test_new_columns_in_csv_fields():
     from fp4cost.backends import get_backend
     fields = S.csv_fields(get_backend("triton"), "gemm")
     for c in ("flush_mode", "temp_base", "cooldown_target_c", "temp_before_cooldown", "cooldown_s",
-              "cooldown_reached", "temp_timing_start", "block_clock_first", "block_clock_last"):
+              "cooldown_reached", "temp_timing_start", "block_clock_first", "block_clock_last",
+              "pass1_first_s", "pass1_rest_s", "timing_loop_s", "attrib_s"):
         assert c in fields
+
+
+def test_trace_one_row_per_sample_in_time_order(tmp_path):
+    """D38: the per-sample trace pairs each sample with the NVML reading taken after it."""
+    import csv
+    from fp4cost.harness.timing import Sample
+    from fp4cost.kernels.gemm import GemmConfig
+    from fp4cost.reference import Recipe
+
+    a, b = GemmConfig(16, 32, 64, 1, 4, 2, "none"), GemmConfig(32, 64, 128, 8, 4, 3, "none")
+    schedule = [a, b, a]
+    timed = [Sample(10.0, 12.0, 1), Sample(20.0, 22.0, 1), Sample(11.0, 13.0, 2)]
+    readings = [{"sm_clock_mhz": c, "temp_c": 40 + i, "power_w": 100.0, "throttle": 0, "pstate": 0}
+                for i, c in enumerate([2700, 2650, 2600])]
+    S._write_trace(str(tmp_path), Recipe("mxfp4", "rn", 0, "ocp"), {"M": 1, "N": 64, "K": 128, "source": "x"},
+                   1, schedule, timed, [100.1, 100.2, 100.3], 100.0, 1, readings)
+    rows = list(csv.DictReader(open(tmp_path / "mxfp4-rn-ocp_1x64x128_a1.csv")))
+    assert [r["config"] for r in rows] == [c.key() for c in schedule]
+    assert [int(r["sm_clock_mhz"]) for r in rows] == [2700, 2650, 2600]
+    assert rows[2]["n_kernels"] == "2" and float(rows[0]["t_s"]) == pytest.approx(0.1)

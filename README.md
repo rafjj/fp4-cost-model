@@ -102,6 +102,10 @@ pipeline works end to end.
    `python scripts/analyze_spread.py results/triton_quant_*_quick.csv` and
    `python scripts/report.py`. Look at the noise table: if the relative IQR is
    near the spread you're trying to measure, increase `--reps`.
+   Before the full GEMM sweep, run the cost/drift pilot (D38, ~15-30 min, tmux):
+   `python scripts/pilot_cost.py run`, then `python scripts/pilot_cost.py summarize`.
+   It decides chunking (D34) and whether the full EVICT cross stays (D36), by
+   rules fixed in the decision log; it prints no speedups.
 6. Build QuTLASS and CUTLASS for sm_120 (`-arch=sm_120a`) and run their
    sm_120 FP4 examples: the starting point for the `cutlass` backend.
 7. Profile 3-4 configs in Nsight Compute and compare achieved occupancy and
@@ -319,6 +323,7 @@ CUTLASS or CUDA timing data**.
 - [x] Clock rule: throttle reasons + 5% clock drop, re-time once, flag
 - [x] Clocks: unlocked protocol, warm-up, absolute clock floor
 - [ ] Quick sweep with correct clocks, noise table (week 1-2)
+- [ ] Cost/drift pilot before the full GEMM sweep (D38)
 - [ ] Build QuTLASS and CUTLASS for sm_120 (week 1-2)
 - [ ] Nsight check of the occupancy estimate (week 3-4)
 - [x] L2 eviction-hint knob for the GEMM (`EVICT`, decision D29)

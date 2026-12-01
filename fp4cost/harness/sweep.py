@@ -20,6 +20,7 @@ import csv
 import os
 import statistics
 import random
+import re
 import time
 import traceback
 from dataclasses import dataclass
@@ -95,6 +96,9 @@ class SweepOptions:
     cooldown_margin_c: int = 5
     cooldown_floor_c: int = 0
     cooldown_max_s: float = 45.0
+    # per-sample telemetry trace (D38 pilot): if set, each timing block also writes
+    # <trace_dir>/<recipe>_<shape>_a<attempt>.csv, one row per sample in time order
+    trace_dir: str | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -304,7 +308,9 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
     # One input at a time, so memory stays at one input; input 0 is kept for timing.
     status, detail, compiled = {}, {}, {}
     n_seeds = max(1, opts.check_seeds)
+    pass1_t = []  # wall-clock of each input's pass: input 0 includes compiling every config (D38)
     for index in range(n_seeds):
+        t_in = time.time()
         try:
             run_i, check_i, meta_i, grid_i = setup(backend, family, shape, recipe, dev, index)
         except torch.cuda.OutOfMemoryError:
@@ -355,6 +361,8 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
         del check_i
         if index > 0:
             del run_i
+        _sync()
+        pass1_t.append(time.time() - t_in)
 
     legal = [c for c in configs if status[c] == "ok"]
     for cfg in legal:
@@ -374,14 +382,21 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
     temp_timing_start = tel[0].get("temp_c", -1)
     in_order = []  # every reading, in time order: clock at the start vs the end of the block
 
+    t_wall = []  # wall-clock at the end of each sample (for the trace and the loop time)
+
     def after_each(i):
         if i % opts.nvml_every == 0:
             tel[0] = telemetry.sample()
             in_order.append(tel[0])
         readings[schedule[i]].append(tel[0])
+        t_wall.append(time.time())
 
+    t_loop0 = time.time()
     timed = time_samples([(lambda c=cfg: run(c)) for cfg in schedule], flusher, after_each,
                          use_cupti=(opts.timer == "cupti"))
+    t_done = time.time()
+    loop_s = (t_wall[-1] - t_loop0) if t_wall else 0.0
+    attrib_s = t_done - (t_wall[-1] if t_wall else t_loop0)  # profiler teardown + kernel attribution
     samples = {c: [] for c in legal}
     ev_samples = {c: [] for c in legal}
     n_kern = {c: set() for c in legal}
@@ -396,6 +411,9 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
 
     block = _clock_summary([t for c in legal for t in readings[c]])
     edges = _clock_edges(in_order)
+    if opts.trace_dir and schedule:
+        _write_trace(opts.trace_dir, recipe, shape, attempt, schedule, timed, t_wall, t_loop0, opts.nvml_every,
+                     in_order)
 
     # ---- write rows
     devd = dev.as_dict()
@@ -416,7 +434,10 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                "flush_mode": opts.flush if opts.l2 == "cold" else "none",
                "temp_base": cool["base"], "cooldown_target_c": cool["target"], "temp_before_cooldown": cool["temp0"],
                "cooldown_s": round(cool["s"], 2), "cooldown_reached": cool["reached"],
-               "temp_timing_start": temp_timing_start}
+               "temp_timing_start": temp_timing_start,
+               "pass1_first_s": round(pass1_t[0], 2) if pass1_t else 0.0,
+               "pass1_rest_s": round(sum(pass1_t[1:]), 2), "timing_loop_s": round(loop_s, 2),
+               "attrib_s": round(attrib_s, 2)}
         if status[cfg] == "ok":
             s = Summary.of(samples[cfg])
             ki = backend.kernel_info(compiled[cfg], cfg)
@@ -442,6 +463,25 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
           f"{len(legal)}/{len(configs)} legal, best {best:.1f} us{clock}, {time.time() - t0:.0f}s")
     del run
     _empty_cache()
+
+
+def _write_trace(trace_dir, recipe, shape, attempt, schedule, timed, t_wall, t0, nvml_every, in_order):
+    """One row per timed sample, in time order: what ran, its CUPTI time and kernel count, and the
+    NVML reading taken after it (D38: the drift curve within a block, not just its two ends)."""
+    os.makedirs(trace_dir, exist_ok=True)
+    name = f"{recipe.tag()}_{'x'.join(map(str, _shape_key(shape)))}_a{attempt}"
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+    cols = ["i", "t_s", "config", "kernel_us", "event_us", "n_kernels",
+            "sm_clock_mhz", "temp_c", "power_w", "throttle", "pstate"]
+    with open(os.path.join(trace_dir, name + ".csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(cols)
+        for i, (cfg, t) in enumerate(zip(schedule, timed)):
+            r = in_order[min(i // nvml_every, len(in_order) - 1)] if in_order else {}
+            w.writerow([i, round(t_wall[i] - t0, 4) if i < len(t_wall) else "", cfg.key(),
+                        t.kernel_us, t.event_us, t.n_kernels,
+                        r.get("sm_clock_mhz", -1), r.get("temp_c", -1), r.get("power_w", -1),
+                        r.get("throttle", -1), r.get("pstate", -1)])
 
 
 def _row_base(backend, family, recipe, shape, cfg, opts, dev, attempt) -> dict:
@@ -616,7 +656,8 @@ _COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode
            "attempt", "clock_locked_mhz", "check_seeds", "sm_clock_max_mhz", "power_limit_w", "warmup_s",
            "block_pstate_max", "block_throttle", "block_clock_min", "block_clock_med",
            "block_clock_readings", "block_clock_first", "block_clock_last", "flush_mode", "temp_base",
-           "cooldown_target_c", "temp_before_cooldown", "cooldown_s", "cooldown_reached", "temp_timing_start"]
+           "cooldown_target_c", "temp_before_cooldown", "cooldown_s", "cooldown_reached", "temp_timing_start",
+           "pass1_first_s", "pass1_rest_s", "timing_loop_s", "attrib_s"]
 _SHAPE = {"quant": ["shape_M", "shape_K", "shape_source"], "had_quant": ["shape_M", "shape_K", "shape_source"],
           "gemm": ["shape_M", "shape_N", "shape_K", "shape_source"]}
 

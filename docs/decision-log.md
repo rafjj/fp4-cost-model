@@ -64,7 +64,8 @@ exists, and every change is recorded here.
 | D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done `8e74de2` |
 | D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done `55e404e` |
 | D36 | 2026-12-01 | EVICT: top-k from a pilot rejected; full cross kept (1020 GEMM configs); fixed stratified subset documented as the fallback if the quick sweep's cost exceeds the estimate by > 3x | decided; full cross is what's built |
-| D37 | 2026-12-01 | Decode-size shapes M = 1, 16, 32, 64 in the Llama set of both families (gate: 40 GEMM, 20 quantizer shapes); quick runs take smallest/median/largest | done |
+| D37 | 2026-12-01 | Decode-size shapes M = 1, 16, 32, 64 in the Llama set of both families (gate: 40 GEMM, 20 quantizer shapes); quick runs take smallest/median/largest | done `b04fc10` |
+| D38 | 2026-12-01 | Sized pilot for the D34/D36 checks: o_proj M = 1 and gate_up M = 8192, MXFP4, all 1020 configs, 30 reps, cold Triton cache; decision rules fixed before the run; quarantined from the analysis | built; run pending |
 
 ---
 
@@ -1612,6 +1613,100 @@ sensitivity over this grid.
 
 ---
 
+### D38. A sized pilot for the D34 and D36 checks
+
+**In short.** The user proposed one run: two extreme shapes, the full config
+space, 30 reps. The first shape stresses compile and CUPTI; the second
+stresses thermal and power-limit drift. Agreed, with changes from reading the
+harness. MXFP4 only, o_proj M = 1 then gate_up M = 8192, all 1020 configs,
+empty Triton cache. The rules that decide chunking (D34) and the full cross
+(D36) are fixed here, before the run. It is a protocol pilot, not data
+collection.
+
+**Why two extremes** (user's reasoning). The full sweep's cost and stability
+lie between the smallest and the largest block. The smallest block is all
+fixed cost (compile, flush, launch, sync, NVML). The largest is the ~10 min
+compute- and power-bound block where drift would show. The quick sweep
+(20 configs x 10 reps) gives neither.
+
+**What reading the harness changed:**
+- **Both shapes stress CUPTI equally.** One profiler session covers each
+  whole block (`time_samples`), so both blocks record the same number of events:
+  1020 x 30 = 30,600 timed kernels, as many flushes and CPU ranges, then one
+  Python pass that matches kernels to samples by time. What M = 1 adds is the
+  overhead per sample with nothing hiding it, and the hardest case for the
+  matching (few-us kernels packed tightly). Any sample with `n_kernels != 1`
+  fails the pilot.
+- **Compile may not be shared across shapes.** M is a plain int argument of
+  the GEMM kernel, not a `tl.constexpr`, and Triton specializes int arguments
+  equal to 1 and divisible by 16. All Llama M values except 1 are multiples
+  of 16, so there may be two compile classes, M = 1 and the rest. That
+  would be ~2 x 1020 compiles per recipe, not the 1020 D36 assumed. The two
+  pilot shapes fall one in each class. They run as separate sweep calls on an
+  empty `TRITON_CACHE_DIR`, and the kernels each shape adds to the cache are
+  counted. **The smoke test already confirmed it:** 8 configs gave 8 new cache
+  entries for M = 1 and another 8 for M = 8192.
+- **The sweep didn't log enough to answer either question.** It printed only the
+  total time per block. New CSV columns (permanent):
+  - `pass1_first_s`: input 0's correctness pass, including compiling every
+    config;
+  - `pass1_rest_s`: inputs 1-9;
+  - `timing_loop_s`: the timed loop, including profiler start;
+  - `attrib_s`: profiler teardown and kernel matching.
+  
+  New option `SweepOptions.trace_dir`: one CSV row per timed sample, in time
+  order: config, CUPTI and event time, kernel count, and the NVML reading after
+  it (clock, temperature, power, throttle bits, P-state). If chunking is needed,
+  the curve says where to cut; `block_clock_first/last` only give the ends.
+
+**Pilot rules** (data quarantine):
+- Read only wall-clock, clocks, temperatures, throttle bits and attribution.
+  No speedup, spread or gate number is computed or looked at. Files go to
+  `results/pilot/`, outside the `results/*.csv` that the analysis reads.
+- Keeps it from counting as "data collection started" (gate thresholds) and
+  avoids the RQ2 leakage raised in D36.
+- The run is the real protocol: cooldown guard, warm-up, 10 correctness inputs,
+  clock rule and re-timing. A re-time counts toward the cost.
+
+**Decision rules, fixed before the run** (`scripts/pilot_cost.py summarize`):
+- **Chunking (D34): needed if** on gate_up M = 8192 the clock falls more than 2%
+  from the first to the last 10% of the block, **or** a thermal or slowdown
+  throttle bit appears (`hw_slowdown`, `sw_thermal`, `hw_thermal`,
+  `hw_power_brake`). `sw_power_cap` alone is reported, not a trigger: at the
+  180 W limit it may be on for the whole block, and what it costs already shows
+  in the clock drop. (It is in the clock rule's bad mask, so the block could
+  be re-timed for it; if so, that is a separate finding to raise.)
+- **Full cross (D36): revisit if**, for one recipe:
+  - projected timing exceeds 3 x 40 min, the D36 estimate; or
+  - projected compile exceeds 3 x 48 min. D36 gave no GEMM compile number.
+    The 48 min basis is the quantizer smoke run (D34): ~56 s for 20 configs,
+    or 2.8 s per config, times 1020.
+- **Projection** (crude by design, enough for a 3x test):
+  - Kernel time per shape = max(flops / F, bytes / B). F is fitted on gate_up
+    M = 8192 and B on o_proj M = 1, both from the mean over configs.
+  - Timing per shape = configs x reps x (kernel time + per-sample overhead and
+    matching, from the M = 1 block).
+  - Checks are interpolated in kernel time between the two blocks.
+  - Compile = the measured cost per class (`pass1_first_s` minus one input's
+    share of `pass1_rest_s`) x the number of specialization classes.
+  - Cooldown + warm-up = the mean per block x the number of shapes.
+  - All 52 GEMM shapes are projected (Llama and stress).
+- **Attribution: fails if** any sample in either block has `n_kernels != 1`.
+
+**Practical.** One recipe: NVFP4 compiles its own kernels, but its cost
+should be close. Expected wall-clock: 15-30 min, so tmux, logging to
+`results/logs/`. Peak memory ~1.5 GB.
+
+**Smoke test** (8 configs, 3 reps, scratchpad):
+- The pipeline works end to end and the compile split is confirmed.
+- Cooldown before the gate_up block was 23 s: the 10-input check pass at
+  M = 8192 heats the card.
+- The smoke numbers are too small to project from.
+
+**Status.** Built; the full pilot runs when the user says.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -1716,20 +1811,18 @@ sensitivity over this grid.
   gate (40%). `--quick` now spans smallest to largest shape.
 - Tests: 232 passed, 2 skipped (`results/logs/pytest_d33_d34.log`). Quantizer
   quick sweep smoke run with the new columns (`results/logs/smoke_d33_d34.log`).
+- Sized pilot (D38): user proposed two extreme shapes, full space, 30 reps;
+  agreed with changes (M = 1 compiles separately from M % 16 == 0; both blocks
+  stress CUPTI equally; new timing columns and a per-sample trace; quarantine;
+  rules fixed before the run). Built `scripts/pilot_cost.py`; smoke test passed.
+  Tests: 243 passed, 2 skipped (`results/logs/pytest_d38.log`).
 
 ---
 
 ## Open questions
 
-- **EVICT cost check** (D36). Full cross adopted; after the GEMM quick sweep,
-  compare compile and timing cost with the D36 estimate (revisit if > 3x).
-- **Chunking long timing blocks** (D34). Deferred: decide from
-  `block_clock_first` / `block_clock_last` after the GEMM quick sweep.
-- **The quick sweep is too small for the D34 and D36 checks.** `--quick` times
-  20 configs x 10 reps, so even gate_up M = 8192 gives a block of seconds, not
-  the ~10 min of the full cross, and compile cost is seen on 20 configs only.
-  Both checks need a run sized for them (e.g. gate_up M = 8192 with the full
-  config space and 30 reps). Decide how before the GEMM quick sweep.
+- **EVICT cost check (D36) and chunking (D34).** Decided by the D38 pilot
+  with rules fixed in D38; pending the run.
 - **"Within 5%" differs between RQ2 and RQ4.** RQ2 uses the share of shapes
   (Llama and stress shapes mixed); RQ4 uses the median regret.
 

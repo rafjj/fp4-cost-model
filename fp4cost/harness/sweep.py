@@ -84,6 +84,17 @@ class SweepOptions:
     warmup_max_s: float = 10.0  # ...and until it leaves its low-power state, or this cap
     timer: str = "cupti"        # "cupti" (kernel durations, D17) or "events" (CUDA events)
     max_configs: int | None = None  # random subset of the config space, for quick runs
+    flush: str = "clean"        # L2 flush in cold mode: "clean" (read pass, D33) or "dirty" (old zero_())
+    # cooldown guard (D34): before a shape's warm-up, wait (idle) until the GPU is at or below
+    # max(T_base + cooldown_margin_c, cooldown_floor_c), at most cooldown_max_s. T_base is the lowest
+    # temperature read in the run so far (at the start of the run and before each shape).
+    # Values from the cooling curve (5060 Ti, 2026-12-01): the die falls from ~72 C to ~55 C within
+    # 1.5 s of the load stopping (it tracks power), then the heatsink takes 25-36 s to get within
+    # 5 C of idle. A 60 C floor would be met in 0.5 s and wait for nothing, so there is none.
+    cooldown: bool = True
+    cooldown_margin_c: int = 5
+    cooldown_floor_c: int = 0
+    cooldown_max_s: float = 45.0
 
 
 # --------------------------------------------------------------------------- #
@@ -252,7 +263,8 @@ def sweep(
     fields = csv_fields(backend, family)
     rng = random.Random(opts.seed)
     telemetry = telemetry or Telemetry()
-    flusher = L2Flusher(dev.l2_bytes) if opts.l2 == "cold" else None
+    flusher = L2Flusher(dev.l2_bytes, mode=opts.flush) if opts.l2 == "cold" else None
+    thermal = {"base": telemetry.sample().get("temp_c", -1)}
     if opts.max_configs and len(configs) > opts.max_configs:
         configs = rng.sample(configs, opts.max_configs)
 
@@ -262,7 +274,8 @@ def sweep(
         print(f"resuming: {len(done)} shapes already in {out_csv}, {len(todo)} to go")
     rng.shuffle(todo)
     ctx = dict(family=family, recipe=recipe, dev=dev, opts=opts, backend=backend,
-               telemetry=telemetry, flusher=flusher, rng=rng, out_csv=out_csv, fields=fields)
+               telemetry=telemetry, flusher=flusher, rng=rng, out_csv=out_csv, fields=fields,
+               thermal=thermal)
 
     def runnable(shape):
         skip = crashed.get(_shape_key(shape), set())
@@ -283,7 +296,7 @@ def sweep(
 
 
 def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts, backend, telemetry, flusher,
-                   rng, out_csv, fields):
+                   rng, out_csv, fields, thermal=None):
     t0 = time.time()
     setup = _setup_quant if family in ("quant", "had_quant") else _setup_gemm
 
@@ -348,6 +361,7 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
         detail[cfg] = f"checked on {n_seeds} inputs"
 
     # ---- pass 2: timing, (config, rep) in random order, one NVML reading per sample
+    cool = _cool_down(telemetry, thermal if thermal is not None else {"base": -1}, opts) if legal else _NO_COOL
     for cfg in legal:
         for _ in range(opts.warmup):
             run(cfg)
@@ -357,10 +371,13 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
     rng.shuffle(schedule)
     readings = {c: [] for c in legal}
     tel = [telemetry.sample()]
+    temp_timing_start = tel[0].get("temp_c", -1)
+    in_order = []  # every reading, in time order: clock at the start vs the end of the block
 
     def after_each(i):
         if i % opts.nvml_every == 0:
             tel[0] = telemetry.sample()
+            in_order.append(tel[0])
         readings[schedule[i]].append(tel[0])
 
     timed = time_samples([(lambda c=cfg: run(c)) for cfg in schedule], flusher, after_each,
@@ -378,6 +395,7 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
         print(f"[{label}] {shape}: CUPTI timing unavailable for this block, fell back to CUDA events")
 
     block = _clock_summary([t for c in legal for t in readings[c]])
+    edges = _clock_edges(in_order)
 
     # ---- write rows
     devd = dev.as_dict()
@@ -393,7 +411,12 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                "sm_clock_max_mhz": dev.max_sm_clock_mhz, "power_limit_w": dev.power_limit_w,
                "warmup_s": round(warm["s"], 2), "block_pstate_max": block["pstate_max"], "timer": timer_used,
                "block_throttle": block["throttle"], "block_clock_min": block["clock_min"],
-               "block_clock_med": block["clock_med"], "block_clock_readings": block["n"]}
+               "block_clock_med": block["clock_med"], "block_clock_readings": block["n"],
+               "block_clock_first": edges["first"], "block_clock_last": edges["last"],
+               "flush_mode": opts.flush if opts.l2 == "cold" else "none",
+               "temp_base": cool["base"], "cooldown_target_c": cool["target"], "temp_before_cooldown": cool["temp0"],
+               "cooldown_s": round(cool["s"], 2), "cooldown_reached": cool["reached"],
+               "temp_timing_start": temp_timing_start}
         if status[cfg] == "ok":
             s = Summary.of(samples[cfg])
             ki = backend.kernel_info(compiled[cfg], cfg)
@@ -462,6 +485,48 @@ def _warm_up(run, legal, flusher, telemetry, opts, max_clock) -> dict:
         ok = pstate_ok and clock_ok
         if (elapsed >= opts.warmup_min_s and ok) or elapsed >= opts.warmup_max_s:
             return {"s": elapsed, "ok": ok}
+
+
+_NO_COOL = {"base": -1, "target": -1, "temp0": -1, "s": 0.0, "reached": True}
+
+
+def _cool_down(telemetry, thermal: dict, opts, dt: float = 0.5) -> dict:
+    """Idle until the GPU is at or below the cooldown target, or opts.cooldown_max_s (decision D34).
+
+    The target is max(T_base + margin, floor), T_base the lowest temperature read in this run
+    (thermal["base"], updated here). Every shape then starts its warm-up and timing from a
+    similar thermal state, whatever the previous shape did. No-op without NVML or with
+    opts.cooldown off; costs one NVML reading when the GPU is already cool.
+    """
+    t = telemetry.sample().get("temp_c", -1)
+    if t is None or t < 0:
+        return dict(_NO_COOL)
+    if thermal.get("base", -1) < 0 or t < thermal["base"]:
+        thermal["base"] = t
+    base = thermal["base"]
+    target = max(base + opts.cooldown_margin_c, opts.cooldown_floor_c)
+    out = {"base": base, "target": target, "temp0": t, "s": 0.0, "reached": t <= target}
+    if not opts.cooldown or t <= target:
+        return out
+    t0 = time.time()
+    while time.time() - t0 < opts.cooldown_max_s:
+        time.sleep(dt)
+        t = telemetry.sample().get("temp_c", -1)
+        if 0 <= t <= target:
+            out["reached"] = True
+            break
+    out["s"] = time.time() - t0
+    return out
+
+
+def _clock_edges(in_order: list[dict], frac: float = 0.1) -> dict:
+    """Median SM clock over the first and the last `frac` of a block's readings (at least one
+    each): within-block drift, to decide whether long blocks need splitting (D34). -1 without NVML."""
+    clocks = [r["sm_clock_mhz"] for r in in_order if r.get("sm_clock_mhz", -1) > 0]
+    if not clocks:
+        return {"first": -1, "last": -1}
+    k = max(1, int(len(clocks) * frac))
+    return {"first": statistics.median(clocks[:k]), "last": statistics.median(clocks[-k:])}
 
 
 def _save_failure(out_csv, backend, family, recipe, shape, index, cfgs, detail, run) -> str:
@@ -550,7 +615,8 @@ _COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode
            "tail_util", "wave_eff", "sm_clock_min", "sm_clock_med", "throttle_reasons", "temp_max", "power_med",
            "attempt", "clock_locked_mhz", "check_seeds", "sm_clock_max_mhz", "power_limit_w", "warmup_s",
            "block_pstate_max", "block_throttle", "block_clock_min", "block_clock_med",
-           "block_clock_readings"]
+           "block_clock_readings", "block_clock_first", "block_clock_last", "flush_mode", "temp_base",
+           "cooldown_target_c", "temp_before_cooldown", "cooldown_s", "cooldown_reached", "temp_timing_start"]
 _SHAPE = {"quant": ["shape_M", "shape_K", "shape_source"], "had_quant": ["shape_M", "shape_K", "shape_source"],
           "gemm": ["shape_M", "shape_N", "shape_K", "shape_source"]}
 

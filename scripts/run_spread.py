@@ -50,6 +50,9 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--timer", choices=["cupti", "events"], default="cupti",
                     help="kernel timer: CUPTI kernel durations (default) or CUDA events (fallback)")
+    ap.add_argument("--flush", choices=["clean", "dirty"], default="clean",
+                    help="L2 flush in cold mode (D33): clean read pass (default) or the old dirty zero_()")
+    ap.add_argument("--no-cooldown", action="store_true", help="skip the cooldown guard before each shape (D34)")
     ap.add_argument("--locked-clock", type=int, default=0, metavar="MHZ",
                     help="the clock set with nvidia-smi -lgc, if any: the clock rule's reference")
     args = ap.parse_args()
@@ -74,7 +77,7 @@ def main():
         json.dump(dev.as_dict(), f, indent=2)
 
     opts = SweepOptions(reps=args.reps, l2=args.l2, max_configs=args.max_configs, timer=args.timer,
-                        clock_locked_mhz=args.locked_clock)
+                        clock_locked_mhz=args.locked_clock, flush=args.flush, cooldown=not args.no_cooldown)
     shapes = gemm_shapes(dev.sm_count) if args.family == "gemm" else quant_shapes(dev.sm_count)
     if args.quick:
         shapes = shapes[:3]

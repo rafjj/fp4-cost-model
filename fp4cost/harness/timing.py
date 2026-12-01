@@ -1,7 +1,7 @@
 """Low-level timing: L2 flushing and CUDA-event measurement of a single launch.
 
 Protocol (from the plan):
-  * flush L2 before every timed launch in "cold" mode (write a buffer >= 2x L2)
+  * flush L2 before every timed launch in "cold" mode (read a buffer >= 2x L2, leaving L2 clean: D33)
   * time one launch per sample with CUDA events; many samples per config
   * the caller randomizes the order of (config, repetition) samples
   * report median and spread, never the mean or the minimum alone
@@ -24,13 +24,38 @@ from dataclasses import dataclass
 import torch
 
 
+FLUSH_MODES = ("clean", "dirty")
+
+
 class L2Flusher:
-    def __init__(self, l2_bytes: int, device="cuda"):
+    """Evict the previous launch's data from L2 before a timed launch (decision D33).
+
+    "clean" (the default): read a buffer >= 2x L2 that is written once, here, and never again.
+    The previous kernel's dirty lines are written back during the flush, and the timed kernel
+    starts with an L2 full of clean lines it doesn't need.
+
+    "dirty" (the old flush, kept for the diagnostic): write the buffer with zero_(). The timed
+    kernel then starts with an L2 full of dirty lines and pays for their write-back; the penalty
+    depends on the config (1.02x-1.41x measured), so it changed rankings, not just times.
+    """
+
+    def __init__(self, l2_bytes: int, device="cuda", mode: str = "clean"):
+        if mode not in FLUSH_MODES:
+            raise ValueError(f"flush mode {mode!r} not in {FLUSH_MODES}")
+        self.mode = mode
         size = max(2 * l2_bytes, 64 * 1024 * 1024)
-        self.buf = torch.empty(size, dtype=torch.int8, device=device)
+        size -= size % 16
+        self.buf = torch.zeros(size, dtype=torch.int8, device=device)
+        self._words = self.buf.view(torch.int32)
+        self._out = torch.zeros((), dtype=torch.int64, device=device)
+        if str(device).startswith("cuda"):
+            torch.cuda.synchronize()
 
     def __call__(self):
-        self.buf.zero_()
+        if self.mode == "clean":
+            torch.sum(self._words, dim=0, out=self._out)
+        else:
+            self.buf.zero_()
 
 
 @dataclass

@@ -59,7 +59,9 @@ exists, and every change is recorded here.
 | D29 | 2026-11-26 | GEMM knob EVICT: L2 eviction hints (none / keep A, stream B); doubles the GEMM config space | done `606249d` |
 | D30 | 2026-11-26 | Keep small-BLOCK_K quantizer configs despite narrow scale stores; add a scale-bytes-per-row feature; layout question opened | done `c9ab3b4` |
 | D31 | 2026-11-26 | Review fixes: NVML handle via the device UUID, SR seed in `Backend.quantize`, `n_regs` tested against the driver, script cleanups | done `734d27a` |
-| D32 | 2026-11-26 | Sweep checks poison output buffers and cover every GEMM tile; `evaluate()` scores each (context, shape) separately | done |
+| D32 | 2026-11-26 | Sweep checks poison output buffers and cover every GEMM tile; `evaluate()` scores each (context, shape) separately | done `9f9ebab` |
+| D33 | 2026-12-01 | Clean L2 flush: read a never-written buffer >= 2x L2 instead of `zero_()`; verified with Nsight Compute | done |
+| D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done |
 
 ---
 
@@ -1223,6 +1225,141 @@ each with tests that fail on the old code.
 
 **Status.** Done.
 
+### D33. Clean L2 flush
+
+**In short.** The cold-L2 flush wrote a 64 MB buffer with `zero_()`, so every
+timed kernel started with an L2 full of dirty lines and paid for writing them
+back. The penalty depended on the config and changed which config won. The
+flush now reads a buffer that is never written, which leaves L2 clean.
+
+**Why.** The project review measured the old flush against a clean one:
+quantizer M = 1024 configs 1.08x to 1.41x slower, gate_up M = 128 GEMM configs
+1.02x to 1.12x, and the best config changed. Write-back of someone else's data
+is not part of a kernel's cost in a real pipeline (the previous layer's output
+is the next layer's input, not unrelated garbage), and because it hits configs
+unevenly it biases rankings and the spread, not just absolute times.
+
+**Details.**
+- `L2Flusher(mode="clean")` (the default): a buffer of max(2 x L2, 64 MB),
+  zeroed once at construction and only read afterwards (`torch.sum` into a
+  preallocated scalar). The first half of the read evicts whatever the previous
+  kernel left; dirty lines are written back during the flush, outside the
+  timed window. `mode="dirty"` keeps the old `zero_()` for diagnostics.
+- Not "write, then read" on the same buffer: the last ~32 MB written would
+  still be in L2 and dirty, and reading it would hit L2 and leave it dirty.
+  The review's diagnostic used that variant, so its numbers are a lower bound
+  on the bias.
+- Verified with Nsight Compute (`scripts/check_flush.py`, application replay so
+  every counter pass sees the same L2 state, ncu's own cache flush and clock
+  locking off; `results/logs/check_flush_d33.csv`). Second launch after each
+  flush:
+
+  | case | flush | us | DRAM read MiB | DRAM write MiB |
+  |---|---|---|---|---|
+  | gemm M=128 gate_up (out 7 MiB) | clean | 258.9 | 59.8 | 4.9 |
+  | | dirty | 274.8 | 59.9 | 13.2 |
+  | same, EVICT=a_last_b_first | clean | 256.5 | 59.7 | 6.4 |
+  | | dirty | 272.4 | 59.6 | 12.1 |
+  | gemm M=2048 gate_up (out 112 MiB) | clean | 2396.5 | 123.3 | 109.3 |
+  | | dirty | 2396.4 | 123.3 | 110.0 |
+  | quant M=1024 K=4096 m16_k128_w4 | clean | 24.7 | 8.0 | 1.5 |
+  | | dirty | 31.0 | 8.0 | 3.6 |
+  | quant M=1024 K=4096 m64_k256_w8 | clean | 26.9 | 8.0 | 2.1 |
+  | | dirty | 28.3 | 8.0 | 2.7 |
+
+  - DRAM reads are identical for clean and dirty, and equal to the kernel's
+    own inputs (quantizer: exactly its 8 MiB input, L2 read hit rate 0%).
+    Nothing useful survives either flush, including lines loaded with
+    `evict_last` (D29).
+  - DRAM writes drop to at most the kernel's own output: the foreign
+    write-back is gone (6-8 MiB in the M = 128 GEMM, 1-2 MiB in the quantizer).
+  - The effect is largest where the kernel is short and its own traffic is
+    small; at M = 2048 the output alone exceeds L2 and both flushes agree.
+- Cost: one 64 MB read per sample instead of one 64 MB write, about the same
+  DRAM time (~0.15 ms) and power. Wall-clock overhead is negligible next to
+  compiling and checking.
+- New column `flush_mode` (clean / dirty / none for warm L2). The column set
+  changed, so older CSVs can't be appended to; the quick-sweep CSV was stale
+  anyway.
+- Allowed as a protocol change because no week-5 data exists.
+
+**Status.** Done.
+
+---
+
+### D34. Cooldown guard before each shape; within-block drift logged
+
+**In short.** Before a shape's warm-up, the sweep waits (idle) until the GPU
+is within 5 C of the coolest temperature seen in the run, at most 45 s. The
+target and the cap come from a measured cooling curve. Splitting long timing
+blocks into chunks with cooldowns in between is deferred until GEMM block
+data shows whether it's needed; the data to decide it is now logged.
+
+**Why.** Heat changes the clock: under load the 5060 Ti runs about 2% slower
+at 70 C than at 55 C, and D14 saw 3.5% over a minute. Within a block that
+drift hits every config about equally (the (config, rep) order is shuffled),
+so rankings are safe, but absolute times feed the models (RQ2, RQ4) across
+shapes. A shape timed right after a hot one shouldn't start warmer than one
+timed after a long compile.
+
+**Details.**
+- Proposed by the user: wait on temperature before warm-up instead of a fixed
+  sleep; target max(T_base + 5, 60 C); chunk huge schedules (10 s) with
+  mini cooldown/warm-up; warm-up 0.4 s; optionally cool only after a block
+  that drifted 2-3%. Discussed and changed as follows.
+- Temperature, not clock, is what the guard waits on: an idle GPU drops to P8
+  (~230 MHz), so there is no meaningful "cool clock" to read without loading
+  it. The clock stays the validity check (D12, D14).
+- No per-card fixed seconds and no T_slowdown - margin target: the slowdown
+  threshold (~90 C+) is a hardware safety limit and would almost never
+  trigger; a target relative to the card's own idle temperature works on every
+  card unchanged.
+- No "only after a block that drifted" condition: it reacts after the damage,
+  and the temperature check costs one NVML reading when the GPU is cool.
+- Cooling curve (`scripts/probe_cooling.py`,
+  `results/logs/cooling_curve_2026-12-01.csv`): idle 37 C, fans at 0%;
+  sweep-like load (bf16 GEMMs with the flush, at the 180 W limit) for 20, 60
+  and 120 s, then idle:
+
+  | load | end of load | to 55 C | to 50 C | to 45 C | to 42 C (base+5) | to 39 C |
+  |---|---|---|---|---|---|---|
+  | 20 s | 67 C, 2707 MHz | 0.5 s | 1.0 s | 6.5 s | 15.0 s | 21.1 s |
+  | 60 s | 70 C, 2677 MHz | 1.0 s | 4.0 s | 15.0 s | 21.1 s | 31.1 s |
+  | 120 s | 72 C, 2670 MHz | 1.5 s | 6.0 s | 17.0 s | 24.6 s | 36.1 s |
+
+  - The die temperature tracks power: it jumps from ~39 to ~55 C within a
+    second of load starting and falls back below 55 C within 1.5 s of it
+    stopping. The slow part (heatsink) is the last 15 C.
+  - So the proposed 60 C floor would be met in 0.5 s every time and the guard
+    would never wait. **The floor is dropped** (`cooldown_floor_c` = 0, kept as
+    an option): target = T_base + 5 C.
+  - Cap 45 s: the worst case measured (120 s of load) reached base + 5 in
+    24.6 s; 45 s leaves margin for a warmer room. Hitting the cap is recorded
+    (`cooldown_reached` = False), not an error.
+  - Clock under load: 2722 MHz at 55 C, 2700 at 60, 2692 at 65, 2670 at 70.
+- T_base is the lowest temperature read in the run (at the start of each
+  `sweep()` call and before each shape's cooldown), so a run started on a warm
+  card lowers its target as the card cools.
+- Warm-up unchanged: adaptive, at least 1 s and until P0-P2 and above the clock
+  floor (D14), 10 s cap. It recalibrates itself on every card, and `warmup_s`
+  records what each shape needed. After a cooldown long enough to reach P8, it
+  brings the card back up as after a compile.
+- Chunking deferred (user agreed): within a block the shuffle spreads drift
+  evenly, and a cooldown every 10 s could double the time of long GEMM blocks.
+  The cooling curve's 120 s load drifted 1.9% (2722 to 2670 MHz). New columns
+  `block_clock_first`, `block_clock_last` (median clock over the first and last
+  10% of a block's readings) measure it per block; decide after the GEMM quick
+  sweep, with ~2% drift as the trigger to reconsider.
+- New columns: `temp_base`, `cooldown_target_c`, `temp_before_cooldown`,
+  `cooldown_s`, `cooldown_reached`, `temp_timing_start`, `block_clock_first`,
+  `block_clock_last`. `run_spread.py --no-cooldown` turns the guard off.
+- Smoke run (quantizer quick sweep, 6 blocks): every shape started at or below
+  its target (42-47 C vs 47-48 C), so the guard never waited; the wait path is
+  covered by unit tests (`tests/test_thermal_flush.py`) and gets its first real
+  use in the GEMM sweep.
+
+**Status.** Done.
+
 ---
 
 ## Steps taken
@@ -1309,17 +1446,19 @@ each with tests that fail on the old code.
   run (see open questions): L2 flush state, gate grouping, EVICT cost, decode
   shapes, RQ2/RQ4 definitions.
 
+### 2026-12-01
+
+- L2 flush decided: clean read-only flush, verified with Nsight Compute (D33).
+- User proposed a thermal guard; discussed, then measured a cooling curve and
+  set the guard from it: T_base + 5 C, 45 s cap, no 60 C floor (D34).
+  Chunking of long blocks deferred until GEMM block data; drift now logged.
+- Tests: 232 passed, 2 skipped (`results/logs/pytest_d33_d34.log`). Quantizer
+  quick sweep smoke run with the new columns (`results/logs/smoke_d33_d34.log`).
+
 ---
 
 ## Open questions
 
-- **L2 flush leaves dirty lines.** `L2Flusher` flushes with `zero_()`, so the
-  timed kernel starts with an L2 full of dirty lines and pays for their write
-  back. Diagnostic with the harness timer, against a flush that leaves L2
-  clean (write, then a read pass): quant M = 1024 configs 1.08x to 1.41x
-  slower; gate_up M = 128 GEMM configs 1.02x to 1.12x, and the best config
-  changes. The penalty depends on the config, so it changes rankings and the
-  spread, not just absolute times. Decide the flush before the week-5 run.
 - **Gate groups are small.** The gate groups by (recipe, L2 regime) within the
   Llama set: 4 shapes per group for the quantizers, 3 to 11 for the GEMM.
   p90 over 4 values is nearly the max, and a family passes if any of its 6
@@ -1327,6 +1466,8 @@ each with tests that fail on the old code.
   recipe), with regime as a breakdown; thresholds unchanged.
 - **EVICT doubles the GEMM space** (D29) on probes that showed no gain; crossing
   it with a subset of configs would halve the cost.
+- **Chunking long timing blocks** (D34). Deferred: decide from
+  `block_clock_first` / `block_clock_last` after the GEMM quick sweep.
 - **No decode-size GEMM shapes.** The Llama GEMM set starts at M = 128.
 - **"Within 5%" differs between RQ2 and RQ4.** RQ2 uses the share of shapes
   (Llama and stress shapes mixed); RQ4 uses the median regret.

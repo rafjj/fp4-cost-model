@@ -148,7 +148,10 @@ config's samples are split into interleaved halves (`median_a_us`,
 `median_b_us`), the oracle and static default are chosen on half A and scored
 on half B, and the unguarded `speedup_*_naive` numbers are printed alongside.
 
-**Timing.** Each sample is one call, L2 flushed before it in cold mode. Its time
+**Timing.** Each sample is one call, L2 flushed before it in cold mode. The
+flush reads a buffer of at least 2x L2 that is never written, so the timed
+kernel finds no useful data in L2 and no dirty lines to write back (D33;
+`flush_mode` column). Its time
 is the sum of the CUPTI kernel durations of the kernels it launched (`timer`
 column; CUDA events are recorded alongside as `median_event_us`). A timed call
 must launch only the kernels being measured: wrappers cache dummy tensors and
@@ -158,7 +161,10 @@ the NVFP4 GEMM's `alpha` is precomputed per input.
 and `THROTTLE_BAD` in `fp4cost/analysis.py`). While a shape's configs compile,
 the GPU drops to its idle state (P8, about 220 MHz on the 5060 Ti) and needs
 about 0.4 s of load to ramp back up, longer than a small shape's whole timing.
-So before timing each shape, the sweep keeps the GPU busy with that shape's
+Before warm-up, a cooldown guard waits (idle) until the GPU is within 5 C of
+the coolest temperature seen in the run, at most 45 s, so every shape starts
+from a similar thermal state (D34; `cooldown_s`, `temp_timing_start`). Then,
+before timing each shape, the sweep keeps the GPU busy with that shape's
 kernels for at least 1 s and until NVML reports P0-P2 (10 s cap). All configs
 of a shape are then timed together as one block. A block is invalid if, during
 its timed samples, NVML reported power-cap, thermal or hardware slowdown

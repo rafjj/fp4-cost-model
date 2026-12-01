@@ -65,7 +65,7 @@ exists, and every change is recorded here.
 | D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done `55e404e` |
 | D36 | 2026-12-01 | EVICT: top-k from a pilot rejected; full cross kept (1020 GEMM configs); fixed stratified subset documented as the fallback if the quick sweep's cost exceeds the estimate by > 3x | decided; full cross is what's built |
 | D37 | 2026-12-01 | Decode-size shapes M = 1, 16, 32, 64 in the Llama set of both families (gate: 40 GEMM, 20 quantizer shapes); quick runs take smallest/median/largest | done `b04fc10` |
-| D38 | 2026-12-01 | Sized pilot for the D34/D36 checks: o_proj M = 1 and gate_up M = 8192, MXFP4, all 1020 configs, 30 reps, cold Triton cache; decision rules fixed before the run; quarantined from the analysis | built; run pending |
+| D38 | 2026-12-01 | Sized pilot for the D34/D36 checks: o_proj M = 1 and gate_up M = 8192, MXFP4, all 1020 configs, 30 reps, cold Triton cache; decision rules fixed before the run; quarantined from the analysis | done; chunking no, compile ok, timing over the D36 limit (revisit pending) |
 
 ---
 
@@ -1703,7 +1703,38 @@ should be close. Expected wall-clock: 15-30 min, so tmux, logging to
   M = 8192 heats the card.
 - The smoke numbers are too small to project from.
 
-**Status.** Built; the full pilot runs when the user says.
+**Result** (2026-12-01, 14:29-15:33, `results/logs/pilot_d38.log`,
+`results/logs/pilot_d38_summary.log`; data in `results/pilot/`, quarantined):
+- **Attribution: OK.** 0 of 61,200 samples had `n_kernels != 1`.
+- **Chunking (D34): not needed.** gate_up M = 8192 timed for 27 min. The clock
+  went from 2737 to 2730 MHz first-to-last 10% (0.26%), no throttle bit at all
+  (not even `sw_power_cap`), max 69 C, median power 126 W of 180 W. M = 1:
+  0.54%. The `sw_power_cap` worry did not happen on this card.
+- **Compile: OK, and the two classes are real.** Each shape compiled all 1020
+  configs (2040 cache entries), ~375 s per class, 0.37 s per config (the 2.8 s
+  basis was mostly the quantizer's checks, not compile). Projected 12.5 min
+  per recipe vs the 144 min limit.
+- **Timing: the D36 revisit rule triggers.** Projected 145 min per recipe vs the
+  120 min limit (3 x 40), 1.2x over the limit. Causes:
+  - the mean config is ~7x the best on gate_up (51.9 ms vs 7.4 ms; slowest
+    287 ms), not the 2x D36 assumed;
+  - fixed cost per sample is ~1.65 ms (0.9 ms flush, launch, sync and NVML;
+    0.75 ms kernel matching), ~44 min per recipe across 52 shapes, which D36
+    left out.
+- **Not in D36 at all:** correctness checks, projected 74 min per recipe
+  (gate_up alone: 18 min for inputs 1-9), and guards (cooldown + warm-up)
+  ~21 min. Total projected: ~252 min (~4.2 h) per recipe, ~8.4 h for both.
+- **Cooldown guard finding:** the M = 1 block hit the 45 s cap without reaching
+  its target (base 36 C at the run start, target 41 C, timing started at
+  51 C) after ~6 min of compile with the GPU idle. With zero-RPM fans the idle
+  temperature drifts above base + 5 and the guard cannot get there by waiting.
+  Up to 45 s x 52 shapes (~39 min) per recipe could be spent this way.
+- The projection is crude (roofline interpolation from two shapes); 1.2x over
+  is within its error, but the rule was fixed in advance and says revisit.
+
+**Status.** Pilot done. Chunking: no. Compile: fine. Timing: revisit triggered
+(D36 fallback = stratified subset); decision pending with the user, along with
+the cooldown-guard plateau issue.
 
 ---
 
@@ -1821,8 +1852,13 @@ should be close. Expected wall-clock: 15-30 min, so tmux, logging to
 
 ## Open questions
 
-- **EVICT cost check (D36) and chunking (D34).** Decided by the D38 pilot
-  with rules fixed in D38; pending the run.
+- **Full sweep cost (D36 revisit, from the D38 pilot).** Projected ~4.2 h per
+  recipe (timing 145 min, over the 120 min limit; checks 74; guards 21;
+  compile 12.5). Options: accept (overnight), the stratified subset, or cut
+  fixed costs. Chunking (D34) settled: not needed.
+- **Cooldown guard can't reach its target when the idle equilibrium drifts**
+  (zero-RPM fans, D38): it waits the full 45 s cap. Consider stopping when the
+  temperature stops falling instead of at base + 5.
 - **"Within 5%" differs between RQ2 and RQ4.** RQ2 uses the share of shapes
   (Llama and stress shapes mixed); RQ4 uses the median regret.
 

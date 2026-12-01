@@ -1,6 +1,7 @@
 """Feasibility check for the swizzled scale layout (open question "scale layout", before D41).
 
-    python scripts/check_swizzle.py            # ~5 min
+    python scripts/check_swizzle.py            # ~5 min, GEMM load variants (before D41)
+    python scripts/check_swizzle.py --quant    # ~1 min, quantizer store: row vs swz (D41 kernels)
 
 The layout cuBLASLt, CUTLASS (sm_100 and sm_120) and QuTLASS use for block scales: atoms of
 128 rows x 4 scale columns stored as 512 contiguous bytes, element (r, c) of an atom at
@@ -232,5 +233,57 @@ def main():
     print(df.groupby(["fmt", "sw"])["vs_sw0"].describe(percentiles=[0.5])[["count", "min", "50%", "max"]])
 
 
+def main_quant():
+    """Quantizer: the D41 kernel writing row-major vs swizzled scales, same configs, interleaved."""
+    import pandas as pd
+    from fp4cost.kernels.quantize import QuantConfig, quantize_triton
+    from fp4cost.reference import swz_numel
+    from fp4cost.harness.sweep import check_quant
+    random.seed(0)
+    torch.manual_seed(0)
+    flush = L2Flusher(torch.cuda.get_device_properties(0).L2_cache_size)
+    base = [(1, 32, 1), (16, 64, 2), (16, 256, 4), (64, 128, 8), (8, 1024, 8), (32, 512, 8)]
+    rows = []
+    for fmt in ("mxfp4", "nvfp4"):
+        rec = Recipe(fmt, "rn")
+        for m, k in [(1, 4096), (512, 4096), (8192, 4096), (8192, 14336)]:
+            x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            ref = quantize(x, rec)
+            gs = ref.global_scale
+            q = torch.empty((m, k // 2), dtype=torch.uint8, device="cuda")
+            sd = torch.float8_e4m3fn if fmt == "nvfp4" else torch.uint8
+            bufs = {"row": torch.empty((m, k // rec.group), dtype=sd, device="cuda"),
+                    "swz": torch.zeros(swz_numel(m, k // rec.group), dtype=torch.uint8, device="cuda").view(sd)}
+            for bm, bk, w in base:
+                if bk < rec.group or bm * bk < 32 * w:
+                    continue
+                runs = {}
+                for lay in ("row", "swz"):
+                    cfg = QuantConfig(bm, bk, w, lay)
+                    fn = (lambda c=cfg, l=lay: quantize_triton(x, rec, c, global_scale=gs, out=(q, bufs[l])))
+                    qt, _ = fn()
+                    ok, msg = check_quant(qt, ref, x, rec)
+                    assert ok, (fmt, m, k, cfg.key(), msg)
+                    runs[lay] = fn
+                sched = [l for l in runs for _ in range(30)]
+                random.shuffle(sched)
+                for l in runs:
+                    runs[l]()
+                torch.cuda.synchronize()
+                ts = time_samples([runs[l] for l in sched], flush)
+                med = {l: statistics.median(t.kernel_us for l2, t in zip(sched, ts) if l2 == l) for l in runs}
+                r = {"fmt": fmt, "shape": f"{m}x{k}", "config": f"m{bm}_k{bk}_w{w}",
+                     "row_us": round(med["row"], 2), "swz_us": round(med["swz"], 2),
+                     "swz_vs_row": round(med["swz"] / med["row"], 3)}
+                rows.append(r)
+                print(r)
+    df = pd.DataFrame(rows)
+    df.to_csv("results/logs/check_swizzle_quant.csv", index=False)
+    best = df.groupby(["fmt", "shape"]).agg(best_row=("row_us", "min"), best_swz=("swz_us", "min"))
+    best["ratio"] = (best["best_swz"] / best["best_row"]).round(3)
+    print(best)
+    print(df.groupby("fmt")["swz_vs_row"].describe(percentiles=[0.5])[["min", "50%", "max"]])
+
+
 if __name__ == "__main__":
-    main()
+    main_quant() if "--quant" in sys.argv else main()

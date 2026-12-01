@@ -13,6 +13,11 @@ Knobs exposed (``GemmConfig``):
   EVICT             L2 eviction priority for the operand loads (decision D29): "none", or
                     "a_last_b_first" (keep activations A, stream weights B). Measured on gate_up:
                     no DRAM saving at M = 128, 11% more DRAM reads at M = 2048, so it is a knob
+  LAYOUT            scale layout read (decision D41): "row" ([rows, K/G]), "swz" (swizzled 128x4
+                    atoms, see reference.SCALE_LAYOUTS; addresses computed per element, any tile),
+                    or "swz_atom" (the same layout, whole 512 B atoms loaded and un-swizzled in
+                    registers; only for BLOCK_M and BLOCK_N multiples of 128 with whole atoms
+                    along K). Feasibility: scripts/check_swizzle.py (native path, bit-exact).
 
 Inputs follow ``fp4cost.reference.QTensor``: packed [rows, K/2] uint8 codes and
 [rows, K/G] scales (uint8 E8M0 for mxfp4, float8_e4m3fn for nvfp4). For nvfp4
@@ -32,7 +37,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..reference import QTensor
+from ..reference import QTensor, swz_padded
 
 
 @dataclass(frozen=True)
@@ -44,15 +49,22 @@ class GemmConfig:
     num_warps: int
     num_stages: int
     EVICT: str = "none"
+    LAYOUT: str = "row"
 
     def as_dict(self):
         return asdict(self)
 
     def key(self) -> str:
-        # EVICT="none" keeps the key it had before the knob existed
+        # EVICT="none" and LAYOUT="row" keep the key it had before those knobs existed
         ev = "" if self.EVICT == "none" else f"_e{EVICT_SHORT[self.EVICT]}"
+        lay = "" if self.LAYOUT == "row" else f"_{self.LAYOUT}"
         return (f"m{self.BLOCK_M}_n{self.BLOCK_N}_k{self.BLOCK_K}_g{self.GROUP_M}"
-                f"_w{self.num_warps}_s{self.num_stages}{ev}")
+                f"_w{self.num_warps}_s{self.num_stages}{ev}{lay}")
+
+    @property
+    def scale_layout(self) -> str:
+        """The layout the inputs' scales must be in: "row" or "swz"."""
+        return "row" if self.LAYOUT == "row" else "swz"
 
     def smem_bytes(self, group: int) -> int:
         """Rough shared-memory estimate per CTA: pipelined A/B tiles + their scales."""
@@ -64,6 +76,13 @@ class GemmConfig:
 # into createpolicy.fractional.L2::evict_* hints, also on the pipelined cp.async path.
 EVICT_POLICIES = {"none": ("", ""), "a_last_b_first": ("evict_last", "evict_first")}
 EVICT_SHORT = {"a_last_b_first": "alb"}
+GEMM_LAYOUTS = ("row", "swz", "swz_atom")
+_SW = {"row": 0, "swz": 1, "swz_atom": 2}
+
+
+def atom_load_ok(bm: int, bn: int, bk: int, group: int) -> bool:
+    """swz_atom loads whole 128-row atoms for both operands and whole atoms (4 scales) along K."""
+    return bm % 128 == 0 and bn % 128 == 0 and (bk // group) % 4 == 0
 
 
 # sm_120 opt-in shared memory per block is ~99 KB (vs ~227 KB on sm_100).
@@ -81,7 +100,11 @@ def gemm_config_space(group: int = 32, smem_limit: int = SM120_SMEM_LIMIT) -> li
             continue
         if bm * bn > 128 * 128 and w < 8:  # big tiles need more warps to hold the accumulator
             continue
-        out.append(c)
+        # D41: every config in both scale layouts, plus the atom load where it applies
+        for lay in GEMM_LAYOUTS:
+            if lay == "swz_atom" and not atom_load_ok(bm, bn, bk, group):
+                continue
+            out.append(GemmConfig(bm, bn, bk, gm, w, st, ev, lay))
     return out
 
 
@@ -89,10 +112,42 @@ DEFAULT_GEMM_CONFIG = GemmConfig(BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, GROUP_M=
 
 
 @triton.jit
+def _load_scales(s_ptr, row0, rows, ki, stride_s, CB, n_rows,
+                 GROUP: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_K: tl.constexpr,
+                 SW: tl.constexpr, EV: tl.constexpr):
+    """The [BLOCK_R, BLOCK_K / GROUP] scales of rows `rows` (starting at row0) for K step ki."""
+    NS: tl.constexpr = BLOCK_K // GROUP
+    if SW == 0:
+        cols = ki * NS + tl.arange(0, NS)
+        return tl.load(s_ptr + rows[:, None] * stride_s + cols[None, :],
+                       mask=rows[:, None] < n_rows, other=0, eviction_policy=EV)
+    elif SW == 1:
+        # swizzled, per-element addresses; rows are padded to 128, so every address is in bounds
+        cols = ki * NS + tl.arange(0, NS)
+        r = rows[:, None]
+        c = cols[None, :]
+        off = ((r // 128) * CB + c // 4) * 512 + (r % 32) * 16 + ((r // 32) % 4) * 4 + c % 4
+        return tl.load(s_ptr + off, eviction_policy=EV)
+    else:
+        # swizzled, whole atoms: [RB, CBT, 512] loaded flat, then un-swizzled in registers
+        RB: tl.constexpr = BLOCK_R // 128
+        CBT: tl.constexpr = NS // 4
+        a_rb = tl.arange(0, RB)
+        a_cb = tl.arange(0, CBT)
+        a_in = tl.arange(0, 512)
+        base = (((row0 // 128) + a_rb[:, None, None]) * CB + ki * CBT + a_cb[None, :, None]) * 512 \
+            + a_in[None, None, :]
+        flat = tl.load(s_ptr + base, eviction_policy=EV)
+        x = tl.reshape(flat, (RB, CBT, 32, 4, 4))                 # [rb, cb, j, i, c]
+        x = tl.permute(x, (0, 3, 2, 1, 4))                         # [rb, i, j, cb, c]
+        return tl.reshape(x, (BLOCK_R, NS))
+
+
+@triton.jit
 def _block_scaled_gemm_kernel(
     a_ptr, b_ptr, sa_ptr, sb_ptr, c_ptr, alpha_ptr,
     M, N, K,
-    stride_am, stride_bn, stride_sam, stride_sbn, stride_cm,
+    stride_am, stride_bn, stride_sam, stride_sbn, stride_cm, CBA, CBB,
     GROUP: tl.constexpr,
     HAS_ALPHA: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -101,6 +156,7 @@ def _block_scaled_gemm_kernel(
     GROUP_M: tl.constexpr,
     EV_A: tl.constexpr,
     EV_B: tl.constexpr,
+    SW: tl.constexpr,
 ):
     # ---- tile swizzle: GROUP_M rows of tiles are walked column by column for L2 reuse
     pid = tl.program_id(0)
@@ -116,31 +172,26 @@ def _block_scaled_gemm_kernel(
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rkp = tl.arange(0, BLOCK_K // 2)        # packed bytes along K
-    rks = tl.arange(0, BLOCK_K // GROUP)    # scales along K
 
     a_ptrs = a_ptr + rm[:, None] * stride_am + rkp[None, :]
     b_ptrs = b_ptr + rn[:, None] * stride_bn + rkp[None, :]
-    sa_ptrs = sa_ptr + rm[:, None] * stride_sam + rks[None, :]
-    sb_ptrs = sb_ptr + rn[:, None] * stride_sbn + rks[None, :]
     m_mask = rm[:, None] < M
     n_mask = rn[:, None] < N
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for _ in range(0, tl.cdiv(K, BLOCK_K)):
+    for ki in range(0, tl.cdiv(K, BLOCK_K)):
         a = tl.load(a_ptrs, mask=m_mask, other=0, eviction_policy=EV_A)
         b = tl.load(b_ptrs, mask=n_mask, other=0, eviction_policy=EV_B)
         # Scales arrive as raw bytes (uint8) for both formats: Triton can't fill masked
         # lanes of an fp8 load with an integer 0, so NVFP4's E4M3 scales are bitcast here.
-        sa = tl.load(sa_ptrs, mask=m_mask, other=0, eviction_policy=EV_A)
-        sb = tl.load(sb_ptrs, mask=n_mask, other=0, eviction_policy=EV_B)
+        sa = _load_scales(sa_ptr, pid_m * BLOCK_M, rm, ki, stride_sam, CBA, M, GROUP, BLOCK_M, BLOCK_K, SW, EV_A)
+        sb = _load_scales(sb_ptr, pid_n * BLOCK_N, rn, ki, stride_sbn, CBB, N, GROUP, BLOCK_N, BLOCK_K, SW, EV_B)
         if HAS_ALPHA:
             sa = sa.to(tl.float8e4nv, bitcast=True)
             sb = sb.to(tl.float8e4nv, bitcast=True)
         acc = tl.dot_scaled(a, sa, "e2m1", tl.trans(b), sb, "e2m1", acc)
         a_ptrs += BLOCK_K // 2
         b_ptrs += BLOCK_K // 2
-        sa_ptrs += BLOCK_K // GROUP
-        sb_ptrs += BLOCK_K // GROUP
 
     if HAS_ALPHA:
         acc = acc * tl.load(alpha_ptr)
@@ -163,9 +214,22 @@ def gemm_triton(a: QTensor, b: QTensor, config: GemmConfig = DEFAULT_GEMM_CONFIG
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.packed.device)
     # rows may be strided (padded or sliced views); columns must be contiguous: the kernel adds
     # column offsets without a stride
-    for name, t in (("a.packed", a.packed), ("b.packed", b.packed), ("a.scales", a.scales),
-                    ("b.scales", b.scales), ("out", out)):
+    lay = config.scale_layout
+    assert a.layout == lay and b.layout == lay, \
+        f"config {config.key()} reads {lay!r} scales; got a: {a.layout!r}, b: {b.layout!r} (reference.to_layout)"
+    if config.LAYOUT == "swz_atom":
+        assert atom_load_ok(config.BLOCK_M, config.BLOCK_N, config.BLOCK_K, g), f"{config.key()}: no whole atoms"
+    for name, t in (("a.packed", a.packed), ("b.packed", b.packed), ("out", out)):
         assert t.dim() == 2 and t.stride(1) == 1, f"{name} must have contiguous columns (stride {t.stride()})"
+    if lay == "row":
+        for name, t in (("a.scales", a.scales), ("b.scales", b.scales)):
+            assert t.dim() == 2 and t.stride(1) == 1, f"{name} must have contiguous columns (stride {t.stride()})"
+        ssa, ssb, cba, cbb = a.scales.stride(0), b.scales.stride(0), 0, 0
+    else:
+        for name, t in (("a.scales", a.scales), ("b.scales", b.scales)):
+            assert t.dim() == 1 and t.is_contiguous(), f"{name}: swizzled scales are a flat contiguous buffer"
+        ssa = ssb = 0
+        cba, cbb = swz_padded(m, k // g)[1] // 4, swz_padded(n, k // g)[1] // 4
     is_nv = a.recipe.fmt == "nvfp4"
     if is_nv and alpha is None:
         alpha = (1.0 / (a.global_scale.float() * b.global_scale.float())).reshape(1)
@@ -175,7 +239,7 @@ def gemm_triton(a: QTensor, b: QTensor, config: GemmConfig = DEFAULT_GEMM_CONFIG
     compiled = _block_scaled_gemm_kernel[grid](
         a.packed, b.packed, a.scales.view(torch.uint8), b.scales.view(torch.uint8), out, alpha_arg,
         m, n, k,
-        a.packed.stride(0), b.packed.stride(0), a.scales.stride(0), b.scales.stride(0), out.stride(0),
+        a.packed.stride(0), b.packed.stride(0), ssa, ssb, out.stride(0), cba, cbb,
         GROUP=g,
         HAS_ALPHA=int(is_nv),
         BLOCK_M=config.BLOCK_M,
@@ -184,6 +248,7 @@ def gemm_triton(a: QTensor, b: QTensor, config: GemmConfig = DEFAULT_GEMM_CONFIG
         GROUP_M=config.GROUP_M,
         EV_A=EVICT_POLICIES[config.EVICT][0],
         EV_B=EVICT_POLICIES[config.EVICT][1],
+        SW=_SW[config.LAYOUT],
         num_warps=config.num_warps,
         num_stages=config.num_stages,
     )

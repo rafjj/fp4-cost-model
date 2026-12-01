@@ -115,8 +115,8 @@ def test_gemm_evict_knob_keys_and_space():
     assert GemmConfig(128, 128, 128, 8, 8, 3, "a_last_b_first").key() == "m128_n128_k128_g8_w8_s3_ealb"
     space = gemm_config_space(32)
     assert {c.EVICT for c in space} == set(EVICT_POLICIES)
-    base = {c.key() for c in space if c.EVICT == "none"}
-    assert {c.key().removesuffix("_ealb") for c in space if c.EVICT != "none"} == base   # every config has both
+    base = {(c.key(), c.LAYOUT) for c in space if c.EVICT == "none"}
+    assert {(c.key().replace("_ealb", ""), c.LAYOUT) for c in space if c.EVICT != "none"} == base   # every config has both
 
 
 @pytest.mark.skipif(INTERPRET, reason="needs compiled PTX")

@@ -130,9 +130,12 @@ Knobs for the MXFP4 GEMM first, then families A and B.
 
 MXFP4 GEMM first, both L2 regimes; then the other families and recipes.
 
+The GEMM sweep is overnight (~16.5 h for both recipes): it runs under a 21 h
+budget rule (decision D41) that starts the next recipe only if the time left
+exceeds 1.2x its estimate. Start it in tmux:
+
 ```bash
-python scripts/run_spread.py --family gemm      --recipes mxfp4-rn
-python scripts/run_spread.py --family gemm      --recipes nvfp4-rn
+python scripts/run_gemm_budget.py > results/logs/gemm_budget_$(date +%F).log 2>&1
 python scripts/run_spread.py --family quant     --recipes mxfp4-rn nvfp4-rn
 python scripts/run_spread.py --family had_quant --recipes mxfp4-rn-h32 nvfp4-rn-h16
 python scripts/analyze_spread.py results/*.csv
@@ -333,6 +336,7 @@ CUTLASS or CUDA timing data**.
 - [ ] Build QuTLASS and CUTLASS for sm_120 (week 1-2)
 - [ ] Nsight check of the occupancy estimate (week 3-4)
 - [x] L2 eviction-hint knob for the GEMM (`EVICT`, decision D29)
+- [x] Scale layout knob, row-major vs swizzled 128x4 atoms, for both kernels (`LAYOUT`, decision D41)
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
 - [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers
 - [ ] `cuda` backend (hand-written), off the critical path

@@ -34,7 +34,8 @@ from ..backends import Backend
 from ..inputs import input_kind, input_seed, make_input
 from ..kernels.gemm import gemm_bytes_moved, gemm_flops
 from ..kernels.quantize import quant_bytes_moved
-from ..reference import Recipe, apply_hadamard, dequantize, nv_global_encode_scale, quantize, rotation_matrix
+from ..reference import (Recipe, apply_hadamard, dequantize, nv_global_encode_scale, quantize, rotation_matrix,
+                         swizzle_scales, swz_numel, to_layout)
 from .device import DeviceInfo, Telemetry
 from .timing import L2Flusher, Summary, time_samples
 
@@ -110,7 +111,8 @@ def check_quant(q, ref, x: torch.Tensor, recipe: Recipe) -> tuple[bool, str]:
     SR: unbiased (small mean error) and close to the RN error level."""
     if recipe.rounding == "rn":
         bad = (q.packed != ref.packed).float().mean().item()
-        bad_s = (q.scales.view(torch.uint8) != ref.scales.view(torch.uint8)).float().mean().item()
+        # compared in row-major order whatever layout the kernel wrote (D41)
+        bad_s = (q.rowmajor_scales().view(torch.uint8) != ref.scales.view(torch.uint8)).float().mean().item()
         tol = 1e-3 if recipe.hadamard else 0.0
         return (bad <= tol and bad_s <= tol), f"code_mismatch={bad:.2e} scale_mismatch={bad_s:.2e}"
     target = apply_hadamard(x.float(), recipe.hadamard) if recipe.hadamard else x.float()
@@ -189,18 +191,23 @@ def _setup_quant(backend: Backend, family: str, shape: dict, recipe: Recipe, dev
     gs = nv_global_encode_scale(src) if recipe.fmt == "nvfp4" else None
     ref = quantize(x, Recipe(recipe.fmt, "rn", recipe.hadamard, recipe.mx_scale), global_scale=gs)
     q_buf = torch.empty((m, k // 2), dtype=torch.uint8, device=DEVICE)
-    s_buf = torch.empty((m, k // recipe.group), device=DEVICE,
-                        dtype=torch.float8_e4m3fn if recipe.fmt == "nvfp4" else torch.uint8)
+    s_dtype = torch.float8_e4m3fn if recipe.fmt == "nvfp4" else torch.uint8
+    # one scale buffer per layout (D41); the swizzled one is flat and padded
+    s_bufs = {"row": torch.empty((m, k // recipe.group), device=DEVICE, dtype=s_dtype),
+              "swz": torch.zeros(swz_numel(m, k // recipe.group), device=DEVICE, dtype=torch.uint8).view(s_dtype)}
+    poison = {"row": ~ref.scales.view(torch.uint8), "swz": ~swizzle_scales(ref.scales).view(torch.uint8)}
     rot = rotation_matrix(recipe.hadamard, 0, DEVICE).contiguous() if recipe.hadamard else None
 
     def run(cfg):
-        return backend.quantize(x, recipe, cfg, global_scale=gs, out=(q_buf, s_buf), rot=rot)
+        lay = getattr(cfg, "LAYOUT", "row")
+        return backend.quantize(x, recipe, cfg, global_scale=gs, out=(q_buf, s_bufs[lay]), rot=rot)
 
     def check(cfg):
         # Poison the outputs first: every byte differs from the reference, so a region the kernel
         # never writes fails, instead of passing with an earlier config's correct output (D32).
+        lay = getattr(cfg, "LAYOUT", "row")
         q_buf.copy_(~ref.packed)
-        s_buf.view(torch.uint8).copy_(~ref.scales.view(torch.uint8))
+        s_bufs[lay].view(torch.uint8).copy_(poison[lay])
         q, _ = run(cfg)
         _sync()
         return check_quant(q, ref, x, recipe)
@@ -228,8 +235,12 @@ def _setup_gemm(backend: Backend, family: str, shape: dict, recipe: Recipe, dev:
     alpha = ((1.0 / (a.global_scale.float() * b.global_scale.float())).reshape(1)
              if recipe.fmt == "nvfp4" else None)
 
+    # the same operands in every scale layout a config may read (D41); swizzling copies only scales
+    ops = {"row": (a, b), "swz": (to_layout(a, "swz"), to_layout(b, "swz"))}
+
     def run(cfg):
-        return backend.gemm(a, b, cfg, out=out, alpha=alpha)
+        aa, bb = ops[getattr(cfg, "scale_layout", "row")]
+        return backend.gemm(aa, bb, cfg, out=out, alpha=alpha)
 
     def check(cfg):
         out.fill_(float("nan"))     # poison: an output tile the kernel never writes fails (D32)

@@ -230,13 +230,58 @@ def nv_global_encode_scale(x: torch.Tensor) -> torch.Tensor:
 # Quantize / dequantize
 # --------------------------------------------------------------------------- #
 
+# --------------------------------------------------------------------------- #
+# Scale layouts (decision D41)
+# --------------------------------------------------------------------------- #
+# "row": [rows, K/G], row-major.
+# "swz": the layout of cuBLASLt, CUTLASS (sm_100 and sm_120) and QuTLASS. Atoms of 128 rows x 4
+#        scale columns, 512 contiguous bytes each; element (r, c) of an atom sits at
+#        (r % 32) * 16 + (r // 32) * 4 + c; atoms are stored row-block-major. Rows are padded to a
+#        multiple of 128 and scale columns to a multiple of 4; the buffer is flat [n_bytes].
+# Swizzling is an index permutation, so values are bit-identical in both layouts: correctness
+# checks compare after unswizzling.
+SCALE_LAYOUTS = ("row", "swz")
+SWZ_ROWS, SWZ_COLS = 128, 4
+
+
+def swz_padded(rows: int, cols: int) -> tuple[int, int]:
+    return -(-rows // SWZ_ROWS) * SWZ_ROWS, -(-cols // SWZ_COLS) * SWZ_COLS
+
+
+def swz_numel(rows: int, cols: int) -> int:
+    rp, cp = swz_padded(rows, cols)
+    return rp * cp
+
+
+def swizzle_scales(s: torch.Tensor) -> torch.Tensor:
+    """[rows, cols] scales -> flat swizzled buffer, same dtype; padding is zero."""
+    rows, cols = s.shape
+    rp, cp = swz_padded(rows, cols)
+    u = s.view(torch.uint8)
+    p = torch.zeros((rp, cp), dtype=torch.uint8, device=s.device)
+    p[:rows, :cols] = u
+    # r = rb*128 + i*32 + j, c = cb*4 + cc  ->  ((rb*CB + cb)*32 + j)*16 + i*4 + cc
+    p = p.view(rp // 128, 4, 32, cp // 4, 4).permute(0, 3, 2, 1, 4).contiguous().view(-1)
+    return p.view(s.dtype)
+
+
+def unswizzle_scales(flat: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    """Inverse of swizzle_scales: the [rows, cols] row-major scales (padding dropped)."""
+    rp, cp = swz_padded(rows, cols)
+    u = flat.view(torch.uint8)
+    assert u.numel() == rp * cp, f"swizzled buffer has {u.numel()} bytes, expected {rp * cp}"
+    p = u.view(rp // 128, cp // 4, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(rp, cp)
+    return p[:rows, :cols].contiguous().view(flat.dtype)
+
+
 @dataclass
 class QTensor:
     """A quantized [M, K] tensor.
 
     packed:  [M, K/2] uint8, two E2M1 codes per byte
-    scales:  [M, K/G] uint8 (E8M0 biased exponent) for mxfp4,
-             [M, K/G] float8_e4m3fn for nvfp4
+    scales:  layout "row": [M, K/G] uint8 (E8M0 biased exponent) for mxfp4,
+             [M, K/G] float8_e4m3fn for nvfp4;
+             layout "swz": the same values swizzled into a flat buffer (see SCALE_LAYOUTS)
     global_scale: [1] FP32 encode scale (nvfp4 only); dequant multiplies by 1/global_scale
     """
 
@@ -244,10 +289,28 @@ class QTensor:
     scales: torch.Tensor
     recipe: Recipe
     global_scale: torch.Tensor | None = None
+    layout: str = "row"
 
     @property
     def shape(self):
         return (self.packed.shape[0], self.packed.shape[1] * 2)
+
+    def rowmajor_scales(self) -> torch.Tensor:
+        """The scales as [M, K/G], whatever the layout."""
+        if self.layout == "row":
+            return self.scales
+        m, k = self.shape
+        return unswizzle_scales(self.scales, m, k // self.recipe.group)
+
+
+def to_layout(q: QTensor, layout: str) -> QTensor:
+    """The same quantized tensor with its scales in `layout` (a copy of the scales)."""
+    if layout not in SCALE_LAYOUTS:
+        raise ValueError(f"layout must be one of {SCALE_LAYOUTS}, got {layout!r}")
+    if layout == q.layout:
+        return q
+    s = q.rowmajor_scales()
+    return QTensor(q.packed, swizzle_scales(s) if layout == "swz" else s, q.recipe, q.global_scale, layout)
 
 
 def quantize(
@@ -309,10 +372,11 @@ def dequantize(q: QTensor) -> torch.Tensor:
     m, k = q.shape
     g = q.recipe.group
     vals = e2m1_decode(unpack_nibbles(q.packed)).reshape(m, k // g, g)
+    scales = q.rowmajor_scales()
     if q.recipe.fmt == "mxfp4":
-        mult = pow2(q.scales.to(torch.int32) - 127)
+        mult = pow2(scales.to(torch.int32) - 127)
     else:
-        mult = q.scales.float() / q.global_scale.float()
+        mult = scales.float() / q.global_scale.float()
     return (vals * mult[..., None]).reshape(m, k)
 
 

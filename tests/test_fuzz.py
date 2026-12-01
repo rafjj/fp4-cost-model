@@ -4,6 +4,7 @@ Bit-exact for round-to-nearest (Hadamard: <= 0.1% codes, from FP32 accumulation 
 More seeds: FP4_FUZZ_SEEDS=2000 pytest tests/test_fuzz.py
 """
 
+import dataclasses
 import os
 
 import pytest
@@ -11,7 +12,8 @@ import torch
 
 from fp4cost.harness.sweep import check_quant
 from fp4cost.inputs import CHECK_KINDS, input_seed, make_input
-from fp4cost.reference import Recipe, apply_hadamard, nv_global_encode_scale, quantize, rotation_matrix
+from fp4cost.reference import (Recipe, apply_hadamard, nv_global_encode_scale, quantize, rotation_matrix, swz_numel,
+                               to_layout)
 
 N_SEEDS = int(os.environ.get("FP4_FUZZ_SEEDS", "120"))
 KINDS = sorted(set(CHECK_KINDS))
@@ -59,8 +61,10 @@ def test_fuzz_quantize_kernel_matches_reference(recipe):
     from fp4cost.backends import get_backend
     b = get_backend("triton")
     space = b.config_space("quant", recipe)
-    cfgs = [space[0], space[len(space) // 2], space[-1]]
-    m, k = 64, 512
+    picks = [space[0], space[len(space) // 2], space[-1]]
+    # every pick in both scale layouts (D41)
+    cfgs = [dataclasses.replace(c, LAYOUT=lay) for c in picks for lay in ("row", "swz")]
+    m, k = 200, 512            # 200 rows: a partial 128-row swizzle atom
     failures = []
     for i in range(N_SEEDS):
         kind = KINDS[i % len(KINDS)]
@@ -71,8 +75,10 @@ def test_fuzz_quantize_kernel_matches_reference(recipe):
             if k % cfg.BLOCK_K:
                 continue
             q_buf = torch.empty((m, k // 2), dtype=torch.uint8, device="cuda")
-            s_buf = torch.empty((m, k // recipe.group), device="cuda",
-                                dtype=torch.float8_e4m3fn if recipe.fmt == "nvfp4" else torch.uint8)
+            s_dtype = torch.float8_e4m3fn if recipe.fmt == "nvfp4" else torch.uint8
+            s_buf = (torch.full((swz_numel(m, k // recipe.group),), 0xA5, dtype=torch.uint8, device="cuda")
+                     .view(s_dtype) if cfg.LAYOUT == "swz"
+                     else torch.empty((m, k // recipe.group), device="cuda", dtype=s_dtype))
             q, _ = b.quantize(x, recipe, cfg, global_scale=gs, out=(q_buf, s_buf), rot=rot)
             ok, msg = check_quant(q, ref, x, recipe)
             if not ok:
@@ -104,6 +110,13 @@ GEMM_FUZZ_CONFIGS = [
     "m32_n256_k64_g8_w8_s3",    # very wide N
     "m128_n128_k128_g8_w8_s3",  # the default config
     "m64_n128_k128_g8_w4_s3_ealb",  # L2 eviction hints (EVICT knob, D29)
+    # swizzled scale layout (D41): per-element loads on small, asymmetric and default tiles,
+    # whole-atom loads on the tiles that allow them
+    "m16_n32_k64_g1_w4_s2_swz",
+    "m64_n128_k128_g8_w4_s3_swz",
+    "m128_n128_k128_g8_w8_s3_swz",
+    "m128_n128_k128_g8_w8_s3_swz_atom",
+    "m128_n128_k256_g8_w8_s2_ealb_swz_atom",
 ]
 GEMM_FUZZ_SHAPES = [
     (64, 64, 512),     # tile multiples
@@ -133,6 +146,7 @@ def test_fuzz_gemm_kernel_matches_reference(fmt, cfg_key):
             a = quantize(make_input(m, k, input_seed(shape, "fa", i), kind, "cuda", recipe.group), recipe)
             bb = quantize(make_input(n, k, input_seed(shape, "fb", i), kind, "cuda", recipe.group), recipe)
             da, db = dequantize(a).double(), dequantize(bb).double()
+            a, bb = to_layout(a, cfg.scale_layout), to_layout(bb, cfg.scale_layout)
             # poison the output so a tile the kernel never writes cannot pass by accident
             out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda")
             c, _ = b.gemm(a, bb, cfg, out=out)

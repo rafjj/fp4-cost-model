@@ -10,13 +10,15 @@ Knobs exposed:
   BLOCK_M     rows handled by one program
   BLOCK_K     columns handled by one program (multiple of the group and Hadamard size)
   num_warps   warps per program
+  LAYOUT      scale layout written (decision D41): "row" [M, K/G] or "swz", the swizzled
+              128x4 atoms of cuBLASLt/CUTLASS/QuTLASS (see reference.SCALE_LAYOUTS). The GEMM
+              must read the layout the quantizer wrote, so this is a pipeline-level choice.
 Grid: (cdiv(M, BLOCK_M), K // BLOCK_K). The program count G drives the wave
 structure on a 36-SM card; see ``fp4cost.features``.
 
 Not yet covered (TODO in the plan):
   * column-wise (transposed) output layout for Wgrad
   * the tensor-wide amax pass for NVFP4 (the kernel takes the global scale as input)
-  * swizzled scale layouts expected by CUTLASS (we emit plain [M, K/G] scales)
 """
 
 from __future__ import annotations
@@ -29,7 +31,8 @@ import torch
 import triton
 import triton.language as tl
 
-from ..reference import QTensor, Recipe, nv_global_encode_scale, apply_hadamard, rotation_matrix
+from ..reference import (QTensor, Recipe, apply_hadamard, nv_global_encode_scale, rotation_matrix, swz_numel,
+                         swz_padded)
 
 
 @dataclass(frozen=True)
@@ -37,12 +40,14 @@ class QuantConfig:
     BLOCK_M: int
     BLOCK_K: int
     num_warps: int
+    LAYOUT: str = "row"
 
     def as_dict(self):
         return asdict(self)
 
     def key(self) -> str:
-        return f"m{self.BLOCK_M}_k{self.BLOCK_K}_w{self.num_warps}"
+        # LAYOUT="row" keeps the key it had before the knob existed (D41)
+        return f"m{self.BLOCK_M}_k{self.BLOCK_K}_w{self.num_warps}" + ("" if self.LAYOUT == "row" else f"_{self.LAYOUT}")
 
 
 def quant_config_space(recipe: Recipe) -> list[QuantConfig]:
@@ -52,6 +57,7 @@ def quant_config_space(recipe: Recipe) -> list[QuantConfig]:
     stores BLOCK_K / group bytes of scales per row (1 byte at BLOCK_K = 32 for MXFP4), so those
     configs pay for many narrow, partial-sector stores. That is a physical effect the models should
     see, not a reason to prune before measuring; it does make random-at-k a weaker baseline.
+    Every config comes in both scale layouts (D41).
     """
     min_k = max(recipe.group, recipe.hadamard or 0, 32)
     out = []
@@ -65,8 +71,12 @@ def quant_config_space(recipe: Recipe) -> list[QuantConfig]:
             continue
         if recipe.hadamard and elems // recipe.hadamard < 16:  # tl.dot needs >= 16 rows
             continue
-        out.append(QuantConfig(bm, bk, w))
+        for layout in QUANT_LAYOUTS:
+            out.append(QuantConfig(bm, bk, w, layout))
     return out
+
+
+QUANT_LAYOUTS = ("row", "swz")
 
 
 DEFAULT_QUANT_CONFIG = QuantConfig(BLOCK_M=16, BLOCK_K=256, num_warps=4)
@@ -76,7 +86,7 @@ DEFAULT_QUANT_CONFIG = QuantConfig(BLOCK_M=16, BLOCK_K=256, num_warps=4)
 def _quantize_kernel(
     x_ptr, q_ptr, s_ptr, gscale_ptr, rot_ptr,
     M, K, seed, inv_sqrt_had,
-    stride_xm, stride_qm, stride_sm,
+    stride_xm, stride_qm, stride_sm, CB,
     IS_NV: tl.constexpr,       # 0 = mxfp4, 1 = nvfp4
     GROUP: tl.constexpr,       # 32 or 16
     MX_CEIL: tl.constexpr,     # mxfp4 scale mode: 0 = ocp, 1 = ceil
@@ -84,6 +94,7 @@ def _quantize_kernel(
     HAD: tl.constexpr,         # 0, 16, 32
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SWZ: tl.constexpr,         # scale layout: 0 = row-major, 1 = swizzled 128x4 atoms (D41)
 ):
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
@@ -161,8 +172,14 @@ def _quantize_kernel(
     tl.store(q_ptr + rm[:, None] * stride_qm + rkq[None, :], packed,
              mask=(rm[:, None] < M) & (rkq[None, :] < K // 2))
     rks = pid_k * (BLOCK_K // GROUP) + tl.arange(0, BLOCK_K // GROUP)
-    tl.store(s_ptr + rm[:, None] * stride_sm + rks[None, :], scale_out,
-             mask=(rm[:, None] < M) & (rks[None, :] < K // GROUP))
+    s_mask = (rm[:, None] < M) & (rks[None, :] < K // GROUP)
+    if SWZ:
+        r = rm[:, None]
+        c = rks[None, :]
+        s_off = ((r // 128) * CB + c // 4) * 512 + (r % 32) * 16 + ((r // 32) % 4) * 4 + c % 4
+        tl.store(s_ptr + s_off, scale_out, mask=s_mask)
+    else:
+        tl.store(s_ptr + rm[:, None] * stride_sm + rks[None, :], scale_out, mask=s_mask)
 
 
 _ONES: dict = {}
@@ -202,14 +219,21 @@ def quantize_triton(
     if recipe.hadamard:
         assert config.BLOCK_K % recipe.hadamard == 0
 
+    swz = config.LAYOUT == "swz"
     if out is None:
         q = torch.empty((m, k // 2), dtype=torch.uint8, device=x.device)
         s_dtype = torch.float8_e4m3fn if recipe.fmt == "nvfp4" else torch.uint8
-        s = torch.empty((m, k // g), dtype=s_dtype, device=x.device)
+        # swizzled: padding stays zero, written once here (allocation), never by the kernel
+        s = (torch.zeros(swz_numel(m, k // g), dtype=torch.uint8, device=x.device).view(s_dtype) if swz
+             else torch.empty((m, k // g), dtype=s_dtype, device=x.device))
     else:
         q, s = out
-    for name, t in (("q", q), ("s", s)):
-        assert t.dim() == 2 and t.stride(1) == 1, f"output {name} must have contiguous columns (stride {t.stride()})"
+    assert q.dim() == 2 and q.stride(1) == 1, f"output q must have contiguous columns (stride {q.stride()})"
+    if swz:
+        assert s.dim() == 1 and s.is_contiguous() and s.numel() == swz_numel(m, k // g), \
+            f"swizzled scales need a flat contiguous buffer of {swz_numel(m, k // g)} bytes"
+    else:
+        assert s.dim() == 2 and s.stride(1) == 1, f"output s must have contiguous columns (stride {s.stride()})"
 
     if recipe.fmt == "nvfp4" and global_scale is None:
         src = apply_hadamard(x, recipe.hadamard, hadamard_seed) if recipe.hadamard else x
@@ -225,7 +249,7 @@ def quantize_triton(
     compiled = _quantize_kernel[grid](
         x, q, s, gs, rot_arg,
         m, k, seed, float(1.0 / math.sqrt(recipe.hadamard)) if recipe.hadamard else 1.0,
-        x.stride(0), q.stride(0), s.stride(0),
+        x.stride(0), q.stride(0), s.stride(0) if not swz else 0, swz_padded(m, k // g)[1] // 4,
         IS_NV=int(recipe.fmt == "nvfp4"),
         GROUP=g,
         MX_CEIL=int(recipe.mx_scale == "ceil"),
@@ -233,10 +257,11 @@ def quantize_triton(
         HAD=recipe.hadamard,
         BLOCK_M=config.BLOCK_M,
         BLOCK_K=config.BLOCK_K,
+        SWZ=int(swz),
         num_warps=config.num_warps,
         num_stages=1,
     )
-    qt = QTensor(q, s, recipe, gs if recipe.fmt == "nvfp4" else None)
+    qt = QTensor(q, s, recipe, gs if recipe.fmt == "nvfp4" else None, config.LAYOUT)
     return qt, compiled
 
 

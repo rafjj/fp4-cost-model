@@ -68,6 +68,7 @@ exists, and every change is recorded here.
 | D38 | 2026-12-01 | Sized pilot for the D34/D36 checks: o_proj M = 1 and gate_up M = 8192, MXFP4, all 1020 configs, 30 reps, cold Triton cache; decision rules fixed before the run; quarantined from the analysis | done; chunking no, compile ok, timing over the D36 limit (revisit pending) |
 | D39 | 2026-12-01 | D38 revisit: user accepts ~8.4 h for the full GEMM sweep (both recipes), 10 h ceiling; full cross kept; six options to cut time logged, none built | decided |
 | D40 | 2026-12-01 | One "within 5%": RQ4 uses RQ2's share criterion (>= 80% of Llama shapes within 5%) over every k in 1..64; both RQs scored on the Llama set, stress shapes on the side; rq4_verdict has 5 explicit outcomes; median is a diagnostic | done |
+| D41 | 2026-12-01 | Scale layout as a measured knob (GEMM row/swz/swz_atom: 2080/2116 configs; quantizer row/swz); overnight GEMM sweep under the user's 21 h budget rule (next recipe only if time left > 1.2 x estimate); replaces D39's 10 h ceiling | built |
 
 ---
 
@@ -1793,6 +1794,11 @@ projection (guards ~21 min per recipe).
 **Status.** Decided: full cross, ~8.4 h, 10 h ceiling. Options logged, not
 built; all re-evaluated together if the ceiling is hit.
 
+**Amended by D41 (same day).** The scale layout became a knob, doubling the
+GEMM space (~16.5 h for both recipes). The 10 h ceiling is replaced by the
+user's 21 h budget rule. The time-cutting options above still apply if that
+budget is not enough.
+
 ---
 
 ### D40. One "within 5%" for RQ2 and RQ4, scored on the Llama set
@@ -1895,6 +1901,127 @@ quantities; settle when the RQ4 script is written. The criterion above holds
 either way.
 
 **Status.** Done.
+
+---
+
+### D41. Scale layout measured as a knob; 21 h overnight budget rule
+
+**In short.** The scale layout is now a measured config knob, in both
+kernels, instead of a decision made before data. GEMM `LAYOUT`:
+- `row`: [rows, K/G], as before;
+- `swz`: the swizzled 128x4 atoms used by cuBLASLt, CUTLASS and QuTLASS,
+  loaded with per-element addresses;
+- `swz_atom`: the same layout, loaded as whole atoms, only where tiles allow.
+
+Quantizer `LAYOUT`: `row` or `swz`.
+- Config spaces: GEMM 2080 (MXFP4) and 2116 (NVFP4); quantizer 370 per recipe.
+- The overnight GEMM sweep runs under the user's budget rule:
+  - 21 h in all;
+  - the first recipe always runs;
+  - each next recipe runs only if the time left is more than 1.2 x its estimate.
+
+D39's 10 h ceiling is replaced by this rule. D36's "full cross" becomes the
+full cross x layout.
+
+**How we got here:**
+- The scale layout was an open question since D30. I leaned towards
+  swizzled-only, with a row-major ablation.
+- **Feasibility check** (`scripts/check_swizzle.py`, `results/logs/check_swizzle.log`,
+  commit `1072b34`):
+  - swizzled loads keep the native `OMMA.SF` path and are bit-identical;
+  - the best config per prefill shape is 14-19% faster and is a different
+    config, so the layout changes rankings;
+  - no single load method wins everywhere.
+- A load-method knob was discussed. The narrow version (SW=2 only where it
+  applies) costs ~+26 min. My earlier "past the 10 h ceiling" was wrong for
+  that version and only held for broader ones. The full doubling is ~16 h.
+- **The user chose the full doubling:** layout as a knob on every config. It
+  turns the layout question into a measurement ("how much does layout change
+  the best config"), at the cost of a longer run.
+- Budget: the user proposed 21 h with the 1.2 x rule. I proposed using the
+  max of the projection and the measured rate for the estimate, and
+  logging every decision. I raised that the run could still be going when
+  the user is back; the user will not use the PC until it stops, so there is
+  no GPU-process guard.
+
+**Built:**
+- `reference.py`:
+  - `SCALE_LAYOUTS`, `swizzle_scales`, `unswizzle_scales`, `swz_numel`,
+    `to_layout`;
+  - `QTensor.layout` and `rowmajor_scales()`; `dequantize` reads through it.
+  - Swizzling is an index permutation, checked against the cuBLAS/CUTLASS
+    formula `(r % 32) * 16 + (r // 32) * 4 + c` within 512 B atoms.
+- Quantizer:
+  - writes either layout (`SWZ` constexpr, per-element addresses);
+  - the swizzled buffer is flat and padded (rows to 128, scale columns to 4);
+  - padding is zeroed once at allocation and never written by the kernel or
+    timed. Real pipelines memset it once too.
+- GEMM:
+  - `_load_scales` with the three variants;
+  - the wrapper refuses scales in a layout the config does not read;
+  - `GemmConfig.scale_layout` names the input layout;
+  - `atom_load_ok` = BLOCK_M and BLOCK_N multiples of 128, (BLOCK_K / G) % 4 == 0.
+- Keys: `row` keeps the old keys; others get `_swz` / `_swz_atom`.
+- Sweep:
+  - one scale buffer per layout (quantizer), poisoned per layout before checks;
+  - GEMM operands prepared in both layouts (only the scales are copied);
+  - `check_quant` compares row-major scales whatever the kernel wrote, so the
+    bit-exact rule is unchanged.
+- Features: `cfg_LAYOUT` is a string, so the models treat it as a categorical
+  (D25). `log2_scale_bytes_per_row` keeps its D30 meaning; it describes the
+  row-major access width, and the layout column tells the model which applies.
+- `scripts/run_gemm_budget.py`: the budget driver.
+  - The first recipe always runs.
+  - estimate = max(D38 projection scaled to the config count, measured hours
+    per config of finished recipes x configs).
+  - Each recipe runs in its own `run_spread.py` process, restarted up to 3
+    times on a crash (the sweep resumes).
+  - Every decision is printed and written to `<out>_budget.json`.
+  - `--dry-run`. Projection: MXFP4 8.2 h, NVFP4 8.35 h.
+- Tests:
+  - `tests/test_scale_layout.py`: round trip, formula, padding, `to_layout`,
+    spaces and counts, keys, wrong-layout refusal, GEMM output bit-identical in
+    all three layouts;
+  - `tests/test_gemm_budget.py`;
+  - fuzz: quantizer picks in both layouts at M = 200 (a partial atom); GEMM
+    fuzz adds 5 swizzled configs (per-element and atom, with and without EVICT).
+
+**Quantizer feasibility** (`scripts/check_swizzle.py --quant`,
+`results/logs/check_swizzle_quant.log`): the layout barely matters.
+- Per config, swizzled vs row-major: 0.93-1.04x (MXFP4) and 0.97-1.10x (NVFP4).
+- Best per shape: within +-2%, except NVFP4 M = 1, 1.10x on a 1.2 us kernel.
+- The D30 narrow-store effect is about the same in both layouts: a CTA with
+  few scale columns writes scattered bytes either way.
+
+**Points for the write-up:**
+- Padding at decode: M = 1 makes A's swizzled scale buffer 128 rows. Byte
+  counts (`gemm_bytes_moved`, `quant_bytes_moved`) stay at the unpadded size,
+  and regime labels are unchanged. Padding bytes are never read for rows
+  that produce output.
+- RQ5: the CUTLASS GEMM reads `swz`, so the comparison uses our `swz` configs;
+  `row` stays in the data as the measured alternative.
+- Doubling the space with a near-neutral knob (for the quantizer) makes
+  random-at-k weaker (as in D30). The write-up states the space.
+
+**Budget rule (user's)** in numbers:
+- MXFP4 runs first (~8.2 h projected).
+- NVFP4 runs if the time left exceeds 1.2 x max(8.35 h, MXFP4's measured rate
+  x 2116), i.e. unless MXFP4 takes more than ~11 h.
+- Start 23:00. The user is back at 21:30-22:00 the next day and won't use
+  the PC until it stops. What doesn't fit runs another night (the sweep
+  resumes).
+
+**Allowed as a protocol change:** no week-5 data exists.
+
+**Smoke test** (`results/logs/smoke_d41_gemm.log`, `smoke_d41_quant.log`):
+GEMM and quantizer quick sweeps, both recipes, 20 random configs each:
+- 240 rows, all `ok` through the sweep's own checks;
+- GEMM: 87 row, 24 swz and 9 swz_atom rows; quantizer: 66 row, 54 swz rows.
+
+Tests: 299 passed, 2 skipped (`results/logs/pytest_d41.log`).
+
+**Status.** Built and smoke-tested. The overnight run starts at 23:00 when the
+user says.
 
 ---
 
@@ -2012,6 +2139,10 @@ either way.
 - "Within 5%" (D40): user proposed RQ2's share criterion for RQ4 and Llama-set
   scoring; agreed with the four-case verdict, the k = 1..64 grid (user's), and
   stress shapes kept in training and reported on the side. Built and tested.
+- Scale layout (D41): feasibility check on the GEMM (native, bit-exact,
+  rankings change); user chose layout as a knob on every config and a 21 h
+  budget rule for the overnight sweep. Built, with the quantizer side and a
+  budget driver; quantizer feasibility: layout near-neutral.
   Tests: 243 passed, 2 skipped (`results/logs/pytest_d38.log`).
 
 ---
@@ -2023,33 +2154,6 @@ either way.
   on the new card used to adapt the model, the plan's wording). Settle when
   the RQ4 script is written.
 
-- **Scale layout: row-major or swizzled.** Our scales are row-major
-  [rows, K / group], which makes scale stores and loads narrow (D30).
-  cuBLASLt, CUTLASS's block-scaled kernels (sm_100 and sm_120) and QuTLASS
-  use a swizzled layout (atoms of 128 rows x 4 scale columns, 512 B
-  contiguous). The CUTLASS GEMM will expect it, so either our quantizer
-  writes it or a conversion kernel is needed and timed. Changing it touches
-  the reference, the quantizer, the GEMM and the tests, and changes what we
-  measure. Decide before the CUTLASS backend (RQ5).
-  **Feasibility check, 2026-12-01** (`scripts/check_swizzle.py`,
-  `results/logs/check_swizzle.log`/`.csv`; not sweep data). Swizzled scale
-  loads in the Triton GEMM, two ways: per-element addresses (SW=1, any tile) and
-  whole 512 B atoms un-swizzled with reshape/permute (SW=2, 128-row tiles with
-  whole atoms only). 6 configs x 5 shapes x 2 recipes, 30 interleaved reps,
-  CUPTI, clean flush.
-  - Native path kept everywhere (block_scale mma in PTX, `OMMA.SF` in SASS);
-    every output bit-identical to the row-major kernel; swizzle round-trips
-    exactly.
-  - Per config, mixed: the row-major kernel's weak mid/small tiles get much
-    faster on big shapes (0.50-0.78x time); 128x128 tiles change by
-    -11% to +17%. MXFP4 128x128 BLOCK_K = 128 is slower with SW=2 (1.47-1.68x)
-    and SW=1 (1.10-1.17x), while NVFP4 gains with SW=2 (0.89-0.98x).
-  - Best of the 6 configs per shape: prefill shapes 14-19% faster with a
-    different winning config (m128_n64 or m64_n128 instead of m128_n128);
-    decode MXFP4 2-3% slower, NVFP4 decode 2-5% faster.
-  - So the layout changes which config wins: it must be decided before the
-    GEMM sweep, not only before CUTLASS. The quantizer's store side was not
-    tested.
 - **RQ5 wording and success criterion.** Must be fixed before any CUTLASS or
   CUDA timing data.
 - **Day-to-day reproducibility.** The reps study measured noise within one

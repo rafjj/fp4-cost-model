@@ -144,8 +144,9 @@ thresholds live in `fp4cost/analysis.py` (`GATE_MEDIAN = 1.15`,
 
 Only the Llama layer shapes decide the gate; wave-boundary and probe shapes are
 reported as a separate `stress` shape set. The gate pools all Llama shapes of a
-(backend, family, recipe), every L2 regime together: 24 GEMM shapes, 12
-quantizer shapes; a family passes if either recipe does. A breakdown by L2
+(backend, family, recipe), every L2 regime together: 40 GEMM shapes, 20
+quantizer shapes; a family passes if either recipe does. The token counts are
+M = 1, 16, 32, 64 (decode, D37) and 128 to 8192 (prefill). A breakdown by L2
 regime is always printed next to it, descriptive only (D35). The oracle is noise-guarded: each
 config's samples are split into interleaved halves (`median_a_us`,
 `median_b_us`), the oracle and static default are chosen on half A and scored

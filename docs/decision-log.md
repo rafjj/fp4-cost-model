@@ -64,6 +64,7 @@ exists, and every change is recorded here.
 | D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done `8e74de2` |
 | D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done `55e404e` |
 | D36 | 2026-12-01 | EVICT: top-k from a pilot rejected; full cross kept (1020 GEMM configs); fixed stratified subset documented as the fallback if the quick sweep's cost exceeds the estimate by > 3x | decided; full cross is what's built |
+| D37 | 2026-12-01 | Decode-size shapes M = 1, 16, 32, 64 in the Llama set of both families (gate: 40 GEMM, 20 quantizer shapes); quick runs take smallest/median/largest | done |
 
 ---
 
@@ -1537,6 +1538,78 @@ says the cost is affordable:
 configs), nothing to build. The subset is not built; it would be only if the
 revisit rule triggers.
 
+### D37. Decode-size shapes in the Llama set
+
+**In short.** The Llama grid started at M = 128, so decode, where serving
+spends most of its steps, was missing. Added M = 1, 16, 32, 64 to the Llama
+token counts of both families. They count toward the gate: 40 GEMM shapes
+(16 decode) and 20 quantizer shapes (8 decode). M = 256 stays out for now.
+
+**Why these M values.** Proposed by the user, from the hardware tile.
+- The sm_120 block-scaled MMA is 16 rows tall. Our PTX has
+  `mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale`, the SASS
+  `OMMA.SF.16864`. `ptxas` 13.1 for sm_120a accepts `m16n8k64` and rejects
+  `m8n8k64`, `m16n8k32` and `m8n8k32` ("Illegal matrix shape"). The official
+  PTX ISA section (9.7.16.3, block scaling for `mma.sync`) could not be fetched
+  (the page is too large); the assembler is the evidence here. Triton's `tl.dot`
+  also needs at least 16 rows, and the config space's smallest BLOCK_M is 16.
+- M = 1 is single-sequence decode. 16, 32 and 64 are where a BLOCK_M of the
+  config space (16, 32, 64, 128) fits exactly; 32 was an open question and is
+  included (BLOCK_M = 32's boundary, a common decode batch, minutes of cost).
+- Every M from 1 to 16 runs the same 16-row tile, masked, and differs only in
+  the A operand and the output, small next to the weights (gate_up: 59.6 MiB of
+  compulsory traffic at M = 1, 60.4 MiB at M = 16). M = 1 and 16 are expected
+  to time almost the same; both kept (real decode vs the tile boundary), and the
+  data will show it.
+- M = 256, the other gap in the grid (D35), skipped by the user: not needed now.
+
+**Weighting (user: "a very solid balancing").** One vote per shape in the
+pooled gate (D35): decode is 40% of the GEMM shapes and of the quantizer shapes,
+and two of its four values are near-duplicates. A deliberate choice: in serving,
+decode steps far outnumber prefill steps (prefill dominates FLOPs, decode the
+step count). Extends the D35 statement: the verdict is per-shape config
+sensitivity over this grid.
+
+**Checked before adding.**
+- `gemm_triton` has no assertion on M (only K % BLOCK_K and contiguous
+  columns); rows past M are masked on load and store, so M < BLOCK_M is fine.
+  `gemm_check_rows(m)` returns every row for m <= 256; `check_gemm` works for
+  any row count, and the NaN poisoning (D32) still catches unwritten rows.
+- `scripts/check_small_m.py` runs the sweep's own setup and check at M = 1, 16,
+  32, 64 on the 4 projections, both recipes, all 10 input kinds, 32 configs
+  (every BLOCK_M, GROUP_M 1 and 8, EVICT on and off): 10,240 checks, 0 failures
+  (`results/logs/check_small_m.log`).
+- The GEMM fuzz gains (1, 256, 512); it already had M = 13.
+- Tests: decode shapes in the Llama set of both families (40 and 20), the old
+  M = 16/32/64 probes not duplicated, `quick_shapes` picks; one CV test that
+  hard-coded 6 token counts now reads `TOKEN_COUNTS`. Full suite: 242 passed,
+  2 skipped (`results/logs/pytest_d37.log` has the run before that one-line fix:
+  241 passed, that test failed; its file re-run passes).
+- Wave features handle grids below one wave (32 CTAs on 72 slots: wave_eff
+  0.44).
+
+**Notes.**
+- Quantizers get the same decode M (the activation quantizer runs at the M of
+  the GEMM it feeds; RQ3 compares recipes per shape). The wave probes at M = 16,
+  32, 64 (K = 4096) became Llama shapes (`_dedupe` keeps the first listing);
+  the SM-count probes (36, 72, 145) stay stress shapes.
+- Regime labels mislead at decode: qkv and o_proj come out `in_l2` (12.8 and
+  8.5 MiB), but in cold-L2 mode with no reuse every weight byte still comes from
+  DRAM once. The label measures footprint, not reuse. It only affects the
+  descriptive breakdown (D35) and model features. Also, NVFP4 gate_up at M = 32
+  is `dram` while MXFP4 is `mixed` (more scale bytes, at the 2 x L2 boundary).
+- Decode is where split-K matters: o_proj and down at M <= 16 give 32 CTAs at
+  BLOCK_N = 128, fewer than the 36 SMs. Split-K is planned for weeks 3-4, before
+  the gate; any decode result before it lands reads "without split-K".
+- `--quick` used to take the first 3 shapes, which would now all be decode qkv.
+  `quick_shapes()` takes the smallest, median and largest Llama shape by size:
+  GEMM o_proj M = 1, qkv M = 512, gate_up M = 8192 (the longest block, which
+  D34 and D36 want to see); quantizer qkv-input M = 1 and 512, down-input
+  M = 8192.
+- Allowed as a protocol change: no week-5 data exists.
+
+**Status.** Done.
+
 ---
 
 ## Steps taken
@@ -1637,6 +1710,10 @@ revisit rule triggers.
   stratified subset designed, then the user proposed the full cross: adopted
   (estimated ~40 min of timing per recipe), subset kept as the fallback if the
   quick sweep costs > 3x the estimate.
+- Decode shapes (D37): user proposed M = 1, 16, 64 from the 16-row MMA tile;
+  confirmed with ptxas, verified the wrapper and checks at small M (10,240
+  checks, 0 failures), added 32 too, for both families; decode counts in the
+  gate (40%). `--quick` now spans smallest to largest shape.
 - Tests: 232 passed, 2 skipped (`results/logs/pytest_d33_d34.log`). Quantizer
   quick sweep smoke run with the new columns (`results/logs/smoke_d33_d34.log`).
 
@@ -1648,7 +1725,11 @@ revisit rule triggers.
   compare compile and timing cost with the D36 estimate (revisit if > 3x).
 - **Chunking long timing blocks** (D34). Deferred: decide from
   `block_clock_first` / `block_clock_last` after the GEMM quick sweep.
-- **No decode-size GEMM shapes.** The Llama GEMM set starts at M = 128.
+- **The quick sweep is too small for the D34 and D36 checks.** `--quick` times
+  20 configs x 10 reps, so even gate_up M = 8192 gives a block of seconds, not
+  the ~10 min of the full cross, and compile cost is seen on 20 configs only.
+  Both checks need a run sized for them (e.g. gate_up M = 8192 with the full
+  config space and 30 reps). Decide how before the GEMM quick sweep.
 - **"Within 5%" differs between RQ2 and RQ4.** RQ2 uses the share of shapes
   (Llama and stress shapes mixed); RQ4 uses the median regret.
 

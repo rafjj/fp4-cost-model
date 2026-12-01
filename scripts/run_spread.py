@@ -26,7 +26,7 @@ from fp4cost.backends import BACKENDS, get_backend  # noqa: E402
 from fp4cost.harness.device import device_info  # noqa: E402
 from fp4cost.harness.sweep import SweepOptions, sweep  # noqa: E402
 from fp4cost.reference import Recipe  # noqa: E402
-from fp4cost.shapes import gemm_shapes, quant_shapes  # noqa: E402
+from fp4cost.shapes import gemm_shapes, quant_shapes, quick_shapes  # noqa: E402
 
 
 def parse_recipe(tag: str) -> Recipe:
@@ -46,7 +46,8 @@ def main():
     ap.add_argument("--reps", type=int, default=30)
     ap.add_argument("--l2", choices=["cold", "warm"], default="cold")
     ap.add_argument("--max-configs", type=int, default=None, help="random subset of the config space")
-    ap.add_argument("--quick", action="store_true", help="3 shapes, 20 configs, 10 reps")
+    ap.add_argument("--quick", action="store_true",
+                    help="3 Llama shapes (smallest, median, largest), 20 configs, 10 reps")
     ap.add_argument("--out", default=None)
     ap.add_argument("--timer", choices=["cupti", "events"], default="cupti",
                     help="kernel timer: CUPTI kernel durations (default) or CUDA events (fallback)")
@@ -80,7 +81,7 @@ def main():
                         clock_locked_mhz=args.locked_clock, flush=args.flush, cooldown=not args.no_cooldown)
     shapes = gemm_shapes(dev.sm_count) if args.family == "gemm" else quant_shapes(dev.sm_count)
     if args.quick:
-        shapes = shapes[:3]
+        shapes = quick_shapes(shapes)
         # the quick run must still reach the gate: spread_table decides it on the Llama set only
         assert any(shape_set(s["source"]) == GATE_SET for s in shapes), \
             "--quick shapes contain no Llama shape: the gate would not be exercised"

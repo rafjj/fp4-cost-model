@@ -20,7 +20,14 @@ LLAMA8B_LINEARS = [
     ("gate_up", 28672, 4096),
     ("down", 4096, 14336),
 ]
-TOKEN_COUNTS = [128, 512, 1024, 2048, 4096, 8192]
+# Token counts (M) of the Llama set, which decides the gate (D3, D35). Decode sizes (D37): M = 1 is
+# single-sequence decode; 16, 32, 64 are where a BLOCK_M of the config space fits exactly (the
+# sm_120 block-scaled mma is m16n8k64, so every M from 1 to 16 runs the same 16-row tile, masked).
+# Prefill and chunked-prefill sizes as before. Every shape gets one vote in the pooled gate:
+# decode is 16 of 40 GEMM shapes and 8 of 20 quantizer shapes, a deliberate weighting (D37).
+DECODE_TOKEN_COUNTS = [1, 16, 32, 64]
+PREFILL_TOKEN_COUNTS = [128, 512, 1024, 2048, 4096, 8192]
+TOKEN_COUNTS = DECODE_TOKEN_COUNTS + PREFILL_TOKEN_COUNTS
 
 
 def gemm_shapes(sm_count: int = 36, seed: int = 0, n_wave: int = 12) -> list[dict]:
@@ -49,13 +56,26 @@ def quant_shapes(sm_count: int = 36) -> list[dict]:
         for name, _, k in LLAMA8B_LINEARS
         for m in TOKEN_COUNTS
     ]
-    # Small-M probes: few rows means few programs, so waves and tail effects dominate
+    # Small-M probes: few rows means few programs, so waves and tail effects dominate. M = 16, 32
+    # and 64 at K = 4096 are Llama decode shapes since D37 (listed first, so _dedupe keeps them
+    # in the Llama set); the SM-count multiples stay probes.
     for m in [16, 32, 64, sm_count, sm_count * 2, sm_count * 4 + 1]:
         shapes.append({"M": m, "K": 4096, "source": "wave_probe"})
     # Large shapes well beyond L2 (DRAM-bound regime)
     for m in [16384, 32768]:
         shapes.append({"M": m, "K": 4096, "source": "dram_probe"})
     return _dedupe(shapes)
+
+
+def quick_shapes(shapes: list[dict]) -> list[dict]:
+    """Three Llama shapes for --quick runs: the smallest, the median and the largest by M*N*K (or
+    M*K), so a quick run covers decode, prefill and the longest timing block (D37). The first
+    three shapes of the list used to be taken, which after D37 would all be decode qkv."""
+    llama = sorted((s for s in shapes if str(s["source"]).startswith("llama")),
+                   key=lambda s: (s["M"] * s.get("N", 1) * s["K"], s["M"]))
+    if len(llama) < 3:
+        return llama
+    return [llama[0], llama[len(llama) // 2], llama[-1]]
 
 
 def _dedupe(shapes):

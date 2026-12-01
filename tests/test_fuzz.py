@@ -109,6 +109,7 @@ GEMM_FUZZ_SHAPES = [
     (64, 64, 512),     # tile multiples
     (200, 136, 768),   # tails in M and N; BLOCK_M=16 gives 13 tile rows, a partial GROUP_M=8 group
     (13, 300, 512),    # M below every BLOCK_M; N tail for every BLOCK_N
+    (1, 256, 512),     # single-row decode (D37): one row in a 16-row mma tile
 ]
 
 

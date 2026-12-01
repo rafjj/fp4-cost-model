@@ -326,11 +326,12 @@ def test_static_illegal_on_test_shape_is_counted():
 
 def test_cv_groups_projection_holds_out_all_m():
     from fp4cost.models import cv_groups
+    from fp4cost.shapes import TOKEN_COUNTS
 
     df = synthetic_gemm_sweep(n_configs=5, seed=0)
     g = cv_groups(df, "projection")
     qkv = df["shape_source"] == "llama8b_qkv"
-    assert g[qkv].nunique() == 1 and df.loc[qkv, "shape_M"].nunique() == 6     # every M of qkv together
+    assert g[qkv].nunique() == 1 and df.loc[qkv, "shape_M"].nunique() == len(TOKEN_COUNTS)  # every M of qkv together
     assert g[qkv].iloc[0] not in set(g[df["shape_source"] == "llama8b_down"])
     assert cv_groups(df, "shape").nunique() > g.nunique()
     with pytest.raises(ValueError):

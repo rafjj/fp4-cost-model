@@ -78,3 +78,32 @@ def test_breakdown_notes_a_static_default_illegal_on_a_regime():
     dead = "dram" if static == "a" else "in_l2"
     assert pd.isna(b.loc[dead, "speedup_median"]) and "not legal" in b.loc[dead, "note"]
     assert b.drop(index=dead)["speedup_median"].notna().all()
+
+
+def test_decode_shapes_are_in_the_llama_set():
+    """D37: decode sizes M = 1, 16, 32, 64 join the Llama grid of both families and the gate."""
+    from fp4cost.analysis import GATE_SET, shape_set
+    from fp4cost.shapes import DECODE_TOKEN_COUNTS, LLAMA8B_LINEARS, gemm_shapes, quant_shapes
+
+    assert DECODE_TOKEN_COUNTS == [1, 16, 32, 64]
+    g = [s for s in gemm_shapes(36) if shape_set(s["source"]) == GATE_SET]
+    assert len(g) == 40 and sum(s["M"] in DECODE_TOKEN_COUNTS for s in g) == 16
+    for name, n, k in LLAMA8B_LINEARS:
+        assert {s["M"] for s in g if s["N"] == n and s["K"] == k and s["source"] == f"llama8b_{name}"} >= {1, 16, 32, 64}
+    q = quant_shapes(36)
+    ql = [s for s in q if shape_set(s["source"]) == GATE_SET]
+    assert len(ql) == 20 and sum(s["M"] in DECODE_TOKEN_COUNTS for s in ql) == 8
+    # the old wave probes at M = 16, 32, 64 (K = 4096) are now Llama shapes, not duplicated as probes
+    probes = {(s["M"], s["K"]) for s in q if s["source"] == "wave_probe"}
+    assert not probes & {(16, 4096), (32, 4096), (64, 4096)} and (36, 4096) in probes
+
+
+def test_quick_shapes_cover_decode_prefill_and_the_largest():
+    from fp4cost.shapes import gemm_shapes, quant_shapes, quick_shapes
+
+    g = quick_shapes(gemm_shapes(36))
+    assert [(s["M"], s["N"], s["K"]) for s in g][0] == (1, 4096, 4096)       # o_proj decode
+    assert (g[-1]["M"], g[-1]["N"], g[-1]["K"]) == (8192, 28672, 4096)       # gate_up, the longest block
+    assert all(s["source"].startswith("llama") for s in g) and len(g) == 3
+    q = quick_shapes(quant_shapes(36))
+    assert (q[0]["M"], q[0]["K"]) == (1, 4096) and (q[-1]["M"], q[-1]["K"]) == (8192, 14336)

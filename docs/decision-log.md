@@ -66,6 +66,7 @@ exists, and every change is recorded here.
 | D36 | 2026-12-01 | EVICT: top-k from a pilot rejected; full cross kept (1020 GEMM configs); fixed stratified subset documented as the fallback if the quick sweep's cost exceeds the estimate by > 3x | decided; full cross is what's built |
 | D37 | 2026-12-01 | Decode-size shapes M = 1, 16, 32, 64 in the Llama set of both families (gate: 40 GEMM, 20 quantizer shapes); quick runs take smallest/median/largest | done `b04fc10` |
 | D38 | 2026-12-01 | Sized pilot for the D34/D36 checks: o_proj M = 1 and gate_up M = 8192, MXFP4, all 1020 configs, 30 reps, cold Triton cache; decision rules fixed before the run; quarantined from the analysis | done; chunking no, compile ok, timing over the D36 limit (revisit pending) |
+| D39 | 2026-12-01 | D38 revisit: user accepts ~8.4 h for the full GEMM sweep (both recipes), 10 h ceiling; full cross kept; six options to cut time logged, none built | decided |
 
 ---
 
@@ -1738,6 +1739,54 @@ the cooldown-guard plateau issue.
 
 ---
 
+### D39. Full cross kept after the D38 revisit; 10 h budget for the GEMM sweep
+
+**In short.** The D38 pilot triggered the D36 revisit rule: timing projected at
+145 min per recipe, against a limit of 120. The user accepted the cost. The full
+EVICT cross (1020 configs) stays. The full GEMM sweep is projected at ~8.4 h for
+both recipes, and the user set **10 h** as the acceptable ceiling. The options
+for cutting time are written down below so they aren't lost; none is built.
+
+**Why accept** (user's call, agreed):
+- The overshoot is 1.2x the limit, within the projection's own error.
+- The full cross keeps RQ2 clean: no design assumptions, every EVICT x tile
+  interaction measured, exact oracle (the D36 reasons).
+- 8.4 h fits an overnight run.
+
+**Budget rule.** If a measured run (or a better projection) goes past 10 h for
+the GEMM sweep, pick from the options below, cheapest in scientific cost first.
+
+**Options to cut time, if needed later** (from the D38 cost breakdown, per
+recipe: timing 145 min, checks 74, guards 21, compile 12.5):
+1. **Cheaper kernel matching** (~0.75 ms of the ~1.65 ms fixed cost per
+   sample, ~20 min per recipe). The matching is a Python pass over the
+   profiler's events after each block. Possible fixes: vectorize it, or
+   read CUPTI kernel records directly instead of the torch profiler's events.
+   No effect on what is measured, only on how fast it is processed.
+2. **Fix the cooldown guard plateau** (up to ~39 min per recipe in the worst
+   case). Stop waiting when the temperature stops falling, instead of waiting
+   for base + 5 C, which the zero-RPM idle equilibrium can sit above (D38).
+   Cuts waiting that does nothing.
+3. **Fewer correctness inputs on the largest shapes** (checks are ~74 min per
+   recipe, gate_up alone 18 min). For example, 10 inputs on one shape per
+   projection and fewer elsewhere. Costs coverage: D32's inputs catch
+   tile-boundary bugs, so this needs an argument that a config proven on one M
+   carries over. Last resort among the cheap ones.
+4. **Early stopping of clearly slow configs** (timing is dominated by configs
+   ~7x slower than the best; the slowest is 287 ms on gate_up). Time fewer reps
+   for a config whose first reps are, say, > 3x the current best. Changes
+   the data RQ2 trains on (noisier slow tail) and adds a selection step; needs
+   its own decision.
+5. **Stratified subset** (the D36 fallback, 638 configs, ~35-40% less timing
+   and checking). Drops part of the EVICT x tile cross; the biggest change to
+   what is measured.
+6. **NVML less often** (`nvml_every` > 1). Small saving; weakens the clock rule,
+   which reads every sample. Not recommended.
+
+**Status.** Decided: full cross, ~8.4 h, 10 h ceiling. Options logged, not built.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -1846,16 +1895,15 @@ the cooldown-guard plateau issue.
   agreed with changes (M = 1 compiles separately from M % 16 == 0; both blocks
   stress CUPTI equally; new timing columns and a per-sample trace; quarantine;
   rules fixed before the run). Built `scripts/pilot_cost.py`; smoke test passed.
+- Pilot run (D38): no chunking, compile fine, attribution OK, timing 1.2x over
+  the D36 limit. User accepted ~8.4 h with a 10 h ceiling (D39); time-cutting
+  options logged.
   Tests: 243 passed, 2 skipped (`results/logs/pytest_d38.log`).
 
 ---
 
 ## Open questions
 
-- **Full sweep cost (D36 revisit, from the D38 pilot).** Projected ~4.2 h per
-  recipe (timing 145 min, over the 120 min limit; checks 74; guards 21;
-  compile 12.5). Options: accept (overnight), the stratified subset, or cut
-  fixed costs. Chunking (D34) settled: not needed.
 - **Cooldown guard can't reach its target when the idle equilibrium drifts**
   (zero-RPM fans, D38): it waits the full 45 s cap. Consider stopping when the
   temperature stops falling instead of at base + 5.

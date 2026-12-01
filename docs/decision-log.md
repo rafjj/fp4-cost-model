@@ -63,7 +63,7 @@ exists, and every change is recorded here.
 | D33 | 2026-12-01 | Clean L2 flush: read a never-written buffer >= 2x L2 instead of `zero_()`; verified with Nsight Compute | done `8e74de2` |
 | D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done `8e74de2` |
 | D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done `55e404e` |
-| D36 | 2026-12-01 | EVICT: top-k from a pilot rejected; fixed, stratified, seeded subset of EVICT variants (or the full cross), fraction set from measured compile cost | decided, not built |
+| D36 | 2026-12-01 | EVICT: top-k from a pilot rejected; full cross kept (1020 GEMM configs); fixed stratified subset documented as the fallback if the quick sweep's cost exceeds the estimate by > 3x | decided; full cross is what's built |
 
 ---
 
@@ -1511,10 +1511,31 @@ quick sweep.
   the compile time per config measured in the GEMM quick sweep, logged
   before the full GEMM run.
 
-**Status.** Decided; not built. Pending: compile cost from the GEMM quick
-sweep, then the fraction (or full cross), then the code (`gemm_config_space`
-gains the subset, a stratified seeded sampler, the flag column, tests that
-the subset is deterministic and covers every cell).
+**Amendment (same day): full cross adopted.** The user proposed keeping the
+full cross; agreed. The subset was only a cost measure, and a rough estimate
+says the cost is affordable:
+- Timing: the 24 Llama shapes total ~7 TFLOP per config. At ~200 TFLOPS
+  effective (today's ncu number for gate_up M = 2048, D33) and an average config
+  2x slower than the best, timing is ~40 min per recipe at 1020 configs (~20 at
+  510), plus the wave-boundary shapes and ~0.3 ms of flush per sample.
+- Compile: Triton reuses compiled kernels across shapes (quantizer smoke run,
+  D34: first shape 56 s, the next 1-2 s), so doubling the configs doubles a
+  one-time cost, not a per-shape one. The correctness pass doubles too, mostly
+  launches against references computed once per input.
+- Benefits: no design assumptions, EVICT measured against every tile shape (all
+  interactions in the data), exact oracle, balanced data, no new code.
+- To watch: the longest block, gate_up M = 8192, ~10 min at the full cross
+  (~5 at 510), far past the 2 min of the cooling curve. The shuffle still
+  spreads drift evenly; whether to chunk is the deferred D34 question, decided
+  from `block_clock_first` / `block_clock_last` in the GEMM quick sweep. The
+  subset would not avoid it (5 min is long too).
+- Revisit rule: if the GEMM quick sweep's compile or timing cost comes in more
+  than 3x above these estimates, revisit; the stratified subset above is the
+  documented fallback.
+
+**Status.** Decided. Full cross = the current code (`gemm_config_space`, 1020
+configs), nothing to build. The subset is not built; it would be only if the
+revisit rule triggers.
 
 ---
 
@@ -1612,9 +1633,10 @@ the subset is deterministic and covers every cell).
   recipe); regime breakdown always reported, descriptive only. Logged the
   protection limits of the thresholds and the token-grid dependence.
 - EVICT (D36): user proposed top-k from a pilot, then raised selection bias in
-  RQ2, EVICT x tile interactions and protocol complexity; dropped in favour of
-  a fixed, stratified, seeded subset of EVICT variants (or the full cross),
-  sized from the GEMM quick sweep's compile cost. Decided, not built.
+  RQ2, EVICT x tile interactions and protocol complexity; dropped. Fixed
+  stratified subset designed, then the user proposed the full cross: adopted
+  (estimated ~40 min of timing per recipe), subset kept as the fallback if the
+  quick sweep costs > 3x the estimate.
 - Tests: 232 passed, 2 skipped (`results/logs/pytest_d33_d34.log`). Quantizer
   quick sweep smoke run with the new columns (`results/logs/smoke_d33_d34.log`).
 
@@ -1622,8 +1644,8 @@ the subset is deterministic and covers every cell).
 
 ## Open questions
 
-- **EVICT subset fraction or full cross** (D36). Decide from the compile time per
-  config in the GEMM quick sweep, before the full GEMM run.
+- **EVICT cost check** (D36). Full cross adopted; after the GEMM quick sweep,
+  compare compile and timing cost with the D36 estimate (revisit if > 3x).
 - **Chunking long timing blocks** (D34). Deferred: decide from
   `block_clock_first` / `block_clock_last` after the GEMM quick sweep.
 - **No decode-size GEMM shapes.** The Llama GEMM set starts at M = 128.

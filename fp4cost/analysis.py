@@ -48,6 +48,8 @@ GATE_P90 = 1.5
 RQ2_REGRET = 0.05
 RQ2_K = 4
 RQ2_SHARE = 0.80
+# Scored on the Llama set (decision D40); stress shapes train the models and are reported on the
+# side (share_within_other), never in the verdict.
 # Held-out shapes for RQ2 (decision D23): the verdict uses GroupKFold over (M, N, K) shapes,
 # i.e. new batch sizes for known layers and new shapes. Leave-one-(N, K)-out is reported
 # alongside as a robustness check and never changes the verdict.
@@ -61,8 +63,12 @@ RQ3_SLOWDOWN = 0.05
 RQ3_SHARE = 0.20
 # RQ4: transfer helps if a model fit on the 5060 Ti reaches within RQ4_REGRET of the oracle
 #      on a new card with at most RQ4_MAX_FRACTION of the measurements needed from scratch.
+#      "Reaches within" is RQ2's criterion (decision D40): at least RQ4_SHARE of the held-out
+#      Llama shapes within RQ4_REGRET, at the smallest k in 1..RQ4_K_MAX (every k tested).
 RQ4_REGRET = 0.05
 RQ4_MAX_FRACTION = 0.5
+RQ4_SHARE = RQ2_SHARE
+RQ4_K_MAX = 64
 
 # Clock rule (plan: "drop runs where clocks fall below a set threshold"), fixed before data.
 # A shape's timing block (all its configs, timed together) is invalid if, during its timed
@@ -338,8 +344,9 @@ def noise_table(df: pd.DataFrame) -> pd.DataFrame:
 def rq2_verdict(ev: pd.DataFrame) -> pd.DataFrame:
     """Apply the RQ2 criterion to models.evaluate() output.
 
-    A method succeeds if, at some budget k <= RQ2_K, the share of held-out shapes with
-    regret <= RQ2_REGRET is at least RQ2_SHARE, on the RQ2_SPLIT rows. evaluate() computes that
+    A method succeeds if, at some budget k <= RQ2_K, the share of held-out Llama shapes with
+    regret <= RQ2_REGRET is at least RQ2_SHARE, on the RQ2_SPLIT rows (evaluate() scores the
+    Llama set by default, D40; the stress shapes' share is added as best_share_within_other). evaluate() computes that
     share (share_within) for its `within` threshold, which defaults to RQ2_REGRET. The robustness
     split's best share is added as a column for reference only.
     """
@@ -348,9 +355,15 @@ def rq2_verdict(ev: pd.DataFrame) -> pd.DataFrame:
     if "split" not in ev.columns or not (ev["split"] == RQ2_SPLIT).any():
         raise ValueError(f"evaluate() output has no rows for the RQ2 split {RQ2_SPLIT!r}")
     ev = ev[ev["k"] <= RQ2_K]
-    best = ev[ev["split"] == RQ2_SPLIT].groupby("method")["share_within"].max()
+    prim = ev[ev["split"] == RQ2_SPLIT]
+    best = prim.groupby("method")["share_within"].max()
     out = best.rename("best_share_within").reset_index()
     out["success"] = out["best_share_within"] >= RQ2_SHARE
+    if "scored_on" in prim.columns:
+        out["scored_on"] = prim["scored_on"].iloc[0]
+    if "share_within_other" in prim.columns and prim["share_within_other"].notna().any():
+        # the stress shapes on the same card (D40): reported next to the verdict, never part of it
+        out["best_share_within_other"] = out["method"].map(prim.groupby("method")["share_within_other"].max())
     rob = ev[ev["split"] == RQ2_ROBUSTNESS_SPLIT]
     if len(rob):
         # reported next to the verdict, never part of it
@@ -429,8 +442,28 @@ def rq3_table(df: pd.DataFrame, detail: pd.DataFrame | None = None) -> pd.DataFr
     return pd.DataFrame(rows)
 
 
-def rq4_verdict(k_transfer: float, k_scratch: float) -> bool:
-    """RQ4: transfer helps if reaching within RQ4_REGRET of the oracle on the new card takes
-    at most RQ4_MAX_FRACTION of the measurements needed from scratch (both from
-    models.measurements_to_within(..., target=RQ4_REGRET))."""
-    return k_transfer <= RQ4_MAX_FRACTION * k_scratch
+RQ4_OUTCOMES = ("pass", "fail", "inconclusive", "not_reached", "no_room")
+
+
+def rq4_verdict(k_transfer: float, k_scratch: float, k_max: int = RQ4_K_MAX) -> str:
+    """RQ4 for one method (decision D40). k_* are from models.measurements_to_within(): the
+    smallest k in 1..k_max reaching the RQ2 criterion on the new card, inf if none does.
+
+      both reached        pass if k_transfer <= RQ4_MAX_FRACTION * k_scratch, else fail
+                          (no_room if both are 1: scratch needs one measurement, nothing to save)
+      transfer only       scratch needs > k_max, so pass if k_transfer <= RQ4_MAX_FRACTION * (k_max + 1)
+                          (the ratio is then proven <= the limit), else inconclusive
+      scratch only        fail
+      neither             not_reached (not a pass)
+    """
+    for name, k in (("k_transfer", k_transfer), ("k_scratch", k_scratch)):
+        if not (math.isinf(k) or (k == int(k) and 1 <= k <= k_max)):
+            raise ValueError(f"{name}={k}: must be an integer in 1..{k_max} or inf")
+    t_ok, s_ok = not math.isinf(k_transfer), not math.isinf(k_scratch)
+    if not t_ok:
+        return "fail" if s_ok else "not_reached"
+    if not s_ok:
+        return "pass" if k_transfer <= RQ4_MAX_FRACTION * (k_max + 1) else "inconclusive"
+    if k_scratch == 1 and k_transfer == 1:
+        return "no_room"
+    return "pass" if k_transfer <= RQ4_MAX_FRACTION * k_scratch else "fail"

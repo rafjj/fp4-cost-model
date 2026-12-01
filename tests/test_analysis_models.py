@@ -120,7 +120,7 @@ def test_rq2_and_rq4_verdicts():
     assert v.loc["r", "best_share_within_projection"] == 0.95  # reported, but does not flip the verdict
     with pytest.raises(ValueError):
         rq2_verdict(ev.assign(within=0.10))  # evaluated at a different threshold than RQ2_REGRET
-    assert rq4_verdict(4, 8) and not rq4_verdict(5, 8)
+    assert rq4_verdict(4, 8) == "pass" and rq4_verdict(5, 8) == "fail"
 
 
 def test_evaluate_share_within_follows_threshold():
@@ -340,7 +340,7 @@ def test_cv_groups_projection_holds_out_all_m():
 
 def test_evaluate_projection_split():
     df = synthetic_gemm_sweep(n_configs=10, seed=0)
-    ev, shapes = evaluate(df, budgets=(1,), splits=("projection",), per_shape=True)
+    ev, shapes = evaluate(df, budgets=(1,), splits=("projection",), per_shape=True, score_set=None)
     assert (ev["split"] == "projection").all()
     # every shape is held out exactly once per method and budget
     n = df[["shape_M", "shape_N", "shape_K"]].drop_duplicates().shape[0]
@@ -459,7 +459,7 @@ def test_dirty_sweep_has_no_universal_config():
 
 def test_evaluate_on_dirty_sweep():
     df, sid, x, dead = _dirty_sweep()
-    ev, shapes = evaluate(df, budgets=(1, 4), folds=4, per_shape=True, verbose=False)
+    ev, shapes = evaluate(df, budgets=(1, 4), folds=4, per_shape=True, verbose=False, score_set=None)
     ok = df[df["status"] == "ok"]
     n_ok_shapes = sid[ok.index].nunique()
     assert dead not in set(shapes["shape"])                                # all-failed shape: nothing to evaluate
@@ -547,8 +547,8 @@ def test_evaluate_scores_pooled_recipes_per_recipe():
     for c in ["median_us", "median_a_us", "median_b_us"]:
         nv[c] = nv[c] * 3
     ev, rec = evaluate(pd.concat([mx, nv], ignore_index=True), budgets=(1, 4), splits=("shape",),
-                       per_shape=True, verbose=False)
-    alone = evaluate(mx, budgets=(1, 4), splits=("shape",), verbose=False)
+                       per_shape=True, verbose=False, score_set=None)
+    alone = evaluate(mx, budgets=(1, 4), splits=("shape",), verbose=False, score_set=None)
     n_shapes = mx[["shape_M", "shape_N", "shape_K"]].drop_duplicates().shape[0]
     assert (ev["n_shapes"] == 2 * n_shapes).all()
     assert (alone["n_shapes"] == n_shapes).all()

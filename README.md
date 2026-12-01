@@ -227,7 +227,9 @@ and prints both tables (decision D23): GroupKFold over (M, N, K) shapes, which
 decides the RQ2 verdict (`RQ2_SPLIT`), and right under it leave-one-(N, K)-out,
 a robustness check for layers never seen that does not affect the verdict. Each
 (family, recipe, L2 mode, GPU, shape) is scored on its own, so pooled recipes are
-never mixed (decision D32). Try it now on toy data:
+never mixed (decision D32). Models train on every shape, but the main columns
+score the held-out Llama shapes only, like the gate; the stress shapes are
+reported on the side (`share_within_other`, decision D40). Try it now on toy data:
 
 ```python
 from fp4cost.synthetic import synthetic_gemm_sweep
@@ -242,7 +244,11 @@ real data. Its numbers say nothing about the 5060 Ti.
 
 3-4 rented sm_120 cards with different SM counts and L2 sizes: how many
 measurements on a new GPU reach within 5% of the oracle, compared with starting
-from scratch. The first thing to cut if the schedule slips.
+from scratch. The first thing to cut if the schedule slips. "Within 5%" is
+RQ2's criterion (decision D40): at least 80% of the held-out Llama shapes
+within 5%, at the smallest k from 1 to 64 (`measurements_to_within` on
+`evaluate(..., budgets=RQ4_BUDGETS)`). `rq4_verdict` returns pass, fail,
+inconclusive, not_reached or no_room; median regret is a diagnostic only.
 
 ### Week 12: write-up
 

@@ -67,6 +67,7 @@ exists, and every change is recorded here.
 | D37 | 2026-12-01 | Decode-size shapes M = 1, 16, 32, 64 in the Llama set of both families (gate: 40 GEMM, 20 quantizer shapes); quick runs take smallest/median/largest | done `b04fc10` |
 | D38 | 2026-12-01 | Sized pilot for the D34/D36 checks: o_proj M = 1 and gate_up M = 8192, MXFP4, all 1020 configs, 30 reps, cold Triton cache; decision rules fixed before the run; quarantined from the analysis | done; chunking no, compile ok, timing over the D36 limit (revisit pending) |
 | D39 | 2026-12-01 | D38 revisit: user accepts ~8.4 h for the full GEMM sweep (both recipes), 10 h ceiling; full cross kept; six options to cut time logged, none built | decided |
+| D40 | 2026-12-01 | One "within 5%": RQ4 uses RQ2's share criterion (>= 80% of Llama shapes within 5%) over every k in 1..64; both RQs scored on the Llama set, stress shapes on the side; rq4_verdict has 5 explicit outcomes; median is a diagnostic | done |
 
 ---
 
@@ -1794,6 +1795,109 @@ built; all re-evaluated together if the ceiling is hit.
 
 ---
 
+### D40. One "within 5%" for RQ2 and RQ4, scored on the Llama set
+
+**In short.** RQ4 used "median regret <= 5%" while RQ2 used "at least 80% of
+shapes within 5%". The user proposed one criterion: `measurements_to_within`
+uses `share_within >= RQ2_SHARE`, both RQs are scored on the Llama set, and
+the median is reported as a diagnostic. Agreed, with three additions settled
+together:
+- an explicit verdict for each of the four reached/not-reached cases (user's
+  call);
+- a continuous budget grid, k = 1..64 (user's proposal);
+- stress shapes kept in training, reported on the side.
+
+**Why** (the user's points, plus what came up in review):
+- **The two meanings differed a lot.** The median needs only half the shapes:
+  RQ4 could report "reaches within 5%" with 49% of the new card's shapes
+  more than 5% off. RQ2 needs 80%. Now both RQs mean the same thing.
+- **The Llama set is the only set comparable across cards.** The stress shapes
+  are built from the SM count (wave probes at 36, 72, 145 on this card), so
+  they change from GPU to GPU. Only the Llama shapes are the same everywhere,
+  which RQ4 needs. Scoring RQ2 on them too matches the gate (D35).
+- **The median stays visible:** `k_median` (the old definition) and the
+  median and p90 regret at k are reported next to the verdict.
+
+**Built:**
+- `analysis.py`: `RQ4_SHARE = RQ2_SHARE` (its own name, so each RQ reads
+  clearly); `RQ4_K_MAX = 64`.
+- **`rq4_verdict` returns a label, not a bool** (`RQ4_OUTCOMES`). k = inf means
+  not reached by 64.
+
+  | transfer | scratch | verdict |
+  |---|---|---|
+  | k_t | k_s | pass if k_t <= 0.5 x k_s, else fail; no_room if both are 1 |
+  | k_t | inf | pass if k_t <= 0.5 x 65 (so k_t <= 32), else inconclusive |
+  | inf | k_s | fail |
+  | inf | inf | not_reached |
+
+  - **Row 2:** scratch not reached by 64 means it needs at least 65, so
+    k_t <= 32 proves the ratio is <= 0.5. Between 33 and 64 the ratio is
+    unknown, and calling it a pass would overstate it.
+  - **no_room:** if scratch needs one measurement, transfer can't save
+    anything. Labelled separately so it doesn't read as transfer failing.
+  - **The old code had a bug:** with both inf, `inf <= 0.5 * inf` is True, so
+    "neither reached" came out as "transfer helps".
+  - k values off the grid are rejected.
+- **`measurements_to_within`**:
+  - returns a table: k (criterion), k_median, regret median and p90 at k;
+  - reads the primary split only;
+  - requires every k from 1 to 64 in the evaluation (`RQ4_BUDGETS`) and the
+    matching `within`, and raises otherwise.
+
+  The full grid has to be in `evaluate()`, not in `measurements_to_within`,
+  because the latter only reads `evaluate()`'s table. Cost: the models are
+  trained once per fold, and top-k is a slice of one sort. Kendall tau is now
+  computed once per shape instead of once per k.
+- **`evaluate(..., score_set=GATE_SET)`**: models train on every shape; the
+  main columns score the Llama held-out shapes. `n_shapes_other`,
+  `share_within_other` and `regret_median_other` report the stress shapes on
+  the side, and `scored_on` says which set was scored. `rq2_verdict` adds
+  `best_share_within_other`. `score_set=None` scores everything.
+- **Nested random picks:** the `random` baseline draws one random order per
+  shape and measures its first k configs; before, it drew a fresh sample per
+  k. The models' top-k picks were already nested.
+- Tests: `tests/test_rq_criteria.py` covers the five outcomes, the 32/33 and
+  64 edges, off-grid k, share vs median, never reached, the full-grid
+  requirement, the primary split only, Llama scoring with stress shapes on
+  the side, and monotone shares. Three older tests that count every held-out
+  shape now pass `score_set=None`. 266 passed, 2 skipped
+  (`results/logs/pytest_d40.log`).
+
+**Found while building: the share isn't strictly monotone in k under the
+noise guard.** With split-half medians (choose on half a, score on half b), a
+larger k can swap the pick for a config that is faster on half a but slower on
+half b. The share can then dip slightly. The synthetic data showed one dip,
+1.0 to 0.975 at k = 5 for `gbdt_phys`. Without the guard, nested picks make it
+monotone. Consequences:
+- `measurements_to_within` takes the first k that reaches 80%. That is well
+  defined either way; a later dip is noise between halves, not a lost result.
+- RQ2's grid is unchanged (default budgets 1, 2, 4, 8, 16, verdict over
+  k <= 4), so RQ2's verdict is not affected by the full grid. Without the guard
+  the best share over k <= 4 is the share at k = 4 (tested); with the guard
+  adding k = 3 could raise it slightly, which is why RQ2 keeps its grid.
+
+**Granularity** (user: log it). Scored on the Llama set only, each held-out
+unit moves the share by:
+- quantizer: 5 points (20 shapes per recipe), so 80% allows at most 4 misses;
+- GEMM: 2.5 points (40 shapes), so at most 8 misses.
+
+With two recipes pooled the units double (D32). It's coarse but explicit.
+
+**Allowed as a definition change:** no week-5 data exists (the D38 pilot is
+quarantined protocol data, never evaluated).
+
+**Opened: what "measurements" means in RQ4.** In `evaluate()`, k is the
+selection budget: how many of a model's top picks are timed on a shape. The
+plan's RQ4 says "reuse a model fit on one GPU with k measurements on another",
+which reads like k timings on the new card used to *fit* the model. Different
+quantities; settle when the RQ4 script is written. The criterion above holds
+either way.
+
+**Status.** Done.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -1905,14 +2009,19 @@ built; all re-evaluated together if the ceiling is hit.
 - Pilot run (D38): no chunking, compile fine, attribution OK, timing 1.2x over
   the D36 limit. User accepted ~8.4 h with a 10 h ceiling (D39); time-cutting
   options logged.
+- "Within 5%" (D40): user proposed RQ2's share criterion for RQ4 and Llama-set
+  scoring; agreed with the four-case verdict, the k = 1..64 grid (user's), and
+  stress shapes kept in training and reported on the side. Built and tested.
   Tests: 243 passed, 2 skipped (`results/logs/pytest_d38.log`).
 
 ---
 
 ## Open questions
 
-- **"Within 5%" differs between RQ2 and RQ4.** RQ2 uses the share of shapes
-  (Llama and stress shapes mixed); RQ4 uses the median regret.
+- **What "measurements" means in RQ4** (D40). Selection budget (top-k picks
+  timed on the new card, what `evaluate()` measures) or fitting data (k timings
+  on the new card used to adapt the model, the plan's wording). Settle when
+  the RQ4 script is written.
 
 - **Scale layout: row-major or swizzled.** Our scales are row-major
   [rows, K / group], which makes scale stores and loads narrow (D30).

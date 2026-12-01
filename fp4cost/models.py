@@ -40,7 +40,8 @@ from scipy.stats import kendalltau
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
 
-from fp4cost.analysis import RQ2_REGRET, RQ2_ROBUSTNESS_SPLIT, RQ2_SPLIT, apply_clock_rule, static_ranking
+from fp4cost.analysis import (GATE_SET, RQ2_REGRET, RQ2_ROBUSTNESS_SPLIT, RQ2_SPLIT, RQ4_K_MAX, RQ4_REGRET, RQ4_SHARE,
+                              apply_clock_rule, shape_set, static_ranking)
 from fp4cost.features import device_peaks
 from fp4cost.reference import GROUP_SIZE
 
@@ -285,7 +286,7 @@ def cv_groups(df: pd.DataFrame, split: str) -> pd.Series:
 
 def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: int = 0,
              within: float = RQ2_REGRET, splits=(RQ2_SPLIT, RQ2_ROBUSTNESS_SPLIT), per_shape: bool = False,
-             verbose: bool = True):
+             verbose: bool = True, score_set: str | None = GATE_SET):
     """Cross-validated config selection on held-out shapes, once per split in `splits`
     (decision D23). The RQ2 split ("shape": GroupKFold over (M, N, K) with `folds`) decides the
     verdict; the robustness split ("projection": one (N, K) held out at a time) is reported right
@@ -306,6 +307,16 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     shapes with a pick, and share_within counts it as a miss (over all n_shapes). static_fb is
     static with the fallback down the training ranking.
 
+    Scoring (decision D40): models train on every shape, but the table's columns are computed
+    on the held-out shapes of `score_set` only (the Llama set by default, as for the gate, D35).
+    The other shapes are reported on the side (n_shapes_other, share_within_other,
+    regret_median_other); `scored_on` says which set the main columns cover. With
+    score_set=None, or no shape_source column, every shape is scored.
+
+    The `random` baseline draws one random order per shape and measures its first k configs,
+    so its picks are nested across k like the models' (D40): share_within never falls as k grows.
+    Use budgets=RQ4_BUDGETS (every k from 1 to RQ4_K_MAX) for measurements_to_within.
+
     per_shape=True also returns the per-shape records (with split and CV group), for breakdowns
     such as regret per held-out projection."""
     if "backend" in df.columns and df["backend"].nunique() > 1:
@@ -322,7 +333,7 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
             if verbose:
                 print(f"Robustness check, split={sp!r}: skipped, fewer than 2 groups")
             continue
-        out, r = _evaluate_split(df, sp, budgets, folds, seed, within)
+        out, r = _evaluate_split(df, sp, budgets, folds, seed, within, score_set)
         role = "primary" if sp == RQ2_SPLIT else "robustness"
         out["role"], r["role"] = role, role
         tables.append(out)
@@ -336,17 +347,19 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
 def format_evaluation(ev: pd.DataFrame) -> str:
     """The evaluation as text: the RQ2 split's table, then each robustness split right under it."""
     cols = ["method", "k", "n_shapes", "share_illegal", "regret_mean", "regret_median", "regret_p90",
-            "share_within", "tau_mean"]
+            "share_within", "tau_mean", "n_shapes_other", "share_within_other"]
     parts = []
     for (sp, role), t in ev.groupby(["split", "role"], sort=False):
         head = (f"RQ2 evaluation, split={sp!r} (decides the verdict)" if role == "primary"
                 else f"Robustness check, split={sp!r} (reported only, not part of the verdict)")
-        parts.append(f"{head}; within={t['within'].iloc[0]}, noise_guarded={bool(t['noise_guarded'].iloc[0])}")
-        parts.append(t[cols].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+        scored = f", scored on {t['scored_on'].iloc[0]!r} shapes (*_other: the rest, reported only)" \
+            if "scored_on" in t.columns else ""
+        parts.append(f"{head}; within={t['within'].iloc[0]}, noise_guarded={bool(t['noise_guarded'].iloc[0])}{scored}")
+        parts.append(t[[c for c in cols if c in t.columns]].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
     return "\n\n".join(parts)
 
 
-def _evaluate_split(df, split, budgets, folds, seed, within):
+def _evaluate_split(df, split, budgets, folds, seed, within, score_set=GATE_SET):
     guarded = _halves(df)
     sel_col, score_col = ("median_a_us", "median_b_us") if guarded else ("median_us", "median_us")
     inst_id, ctx_id = instance_ids(df), context_ids(df)
@@ -376,25 +389,36 @@ def _evaluate_split(df, split, budgets, folds, seed, within):
             ok_here = set(cfgs)
             fb = next((c for c in order if c in ok_here), None)
             fb_idx = np.flatnonzero(cfgs == fb)[:1]
+            perm = rng.permutation(len(times))       # one random order per shape: nested picks (D40)
+            ranked = {}
+            for name, p in preds.items():
+                p_g = p.loc[g.index].to_numpy()
+                ranked[name] = (np.argsort(p_g, kind="stable"),
+                                kendalltau(p_g, times).statistic if len(times) > 2 else np.nan)
             for k in budgets:
                 records.append({"method": "static", "k": k, "shape": sid,
                                 "regret": picked_regret(t_sel, t_score, st_idx), "tau": np.nan})
                 records.append({"method": "static_fb", "k": k, "shape": sid,
                                 "regret": picked_regret(t_sel, t_score, fb_idx), "tau": np.nan})
-                pick = rng.choice(len(times), size=min(k, len(times)), replace=False)
                 records.append({"method": "random", "k": k, "shape": sid,
-                                "regret": picked_regret(t_sel, t_score, pick), "tau": np.nan})
-                for name, p in preds.items():
-                    p_g = p.loc[g.index].to_numpy()
-                    top = np.argsort(p_g)[:k]
-                    tau = kendalltau(p_g, times).statistic if len(times) > 2 else np.nan
+                                "regret": picked_regret(t_sel, t_score, perm[:k]), "tau": np.nan})
+                for name, (order_g, tau) in ranked.items():
                     records.append({"method": name, "k": k, "shape": sid,
-                                    "regret": picked_regret(t_sel, t_score, top), "tau": tau})
+                                    "regret": picked_regret(t_sel, t_score, order_g[:k]), "tau": tau})
 
     r = pd.DataFrame(records)
     r["group"] = r["shape"].map(dict(zip(inst_id, groups)))
     r["context"] = r["shape"].map(dict(zip(inst_id, ctx_id)))
-    out = r.groupby(["method", "k"]).agg(
+    if score_set is not None and "shape_source" in df.columns:
+        r["shape_set"] = r["shape"].map(dict(zip(inst_id, df["shape_source"].map(shape_set))))
+        scored_on = score_set
+    else:
+        r["shape_set"] = "all"
+        scored_on = "all"
+    r["scored"] = r["shape_set"] == scored_on
+    if not r["scored"].any():
+        raise ValueError(f"no held-out shape is in the scored set {scored_on!r}")
+    out = r[r["scored"]].groupby(["method", "k"]).agg(
         n_shapes=("regret", "size"),
         n_illegal=("regret", lambda s: int(s.isna().sum())),
         regret_mean=("regret", "mean"),
@@ -405,13 +429,52 @@ def _evaluate_split(df, split, budgets, folds, seed, within):
     ).reset_index()
     out.insert(out.columns.get_loc("regret_mean"), "share_illegal", out["n_illegal"] / out["n_shapes"])
     out.insert(out.columns.get_loc("share_within"), "within", within)
+    # the shapes outside the scored set (stress shapes): reported on the side, never in a verdict
+    other = r[~r["scored"]].groupby(["method", "k"]).agg(
+        n_shapes_other=("regret", "size"),
+        share_within_other=("regret", lambda s: (s <= within).mean()),
+        regret_median_other=("regret", "median"),
+    ).reset_index()
+    out = out.merge(other, on=["method", "k"], how="left")
+    out["n_shapes_other"] = out["n_shapes_other"].fillna(0).astype(int)
+    out["scored_on"] = scored_on
     out["noise_guarded"] = guarded
     out["split"] = split
     r["split"] = split
     return out, r
 
 
-def measurements_to_within(df_eval: pd.DataFrame, target: float = 0.05) -> pd.Series:
-    """Smallest budget k at which a method's median regret is <= target (per method)."""
-    ok = df_eval[df_eval["regret_median"] <= target]
-    return ok.groupby("method")["k"].min().reindex(df_eval["method"].unique()).fillna(math.inf)
+RQ4_BUDGETS = tuple(range(1, RQ4_K_MAX + 1))
+
+
+def measurements_to_within(df_eval: pd.DataFrame, target: float = RQ4_REGRET, share: float = RQ4_SHARE,
+                           split: str = RQ2_SPLIT) -> pd.DataFrame:
+    """Per method, the smallest budget k at which at least `share` of the scored held-out shapes
+    have regret <= `target` (decision D40: the same criterion as RQ2), inf if no k in the grid
+    reaches it. evaluate() must have run with within=target on every k from 1 to RQ4_K_MAX
+    (budgets=RQ4_BUDGETS): a coarse grid can't resolve the ratio rq4_verdict tests.
+
+    Diagnostics on the side, never part of the verdict: k_median, the smallest k at which the
+    median regret is <= target (the old definition), and the median and p90 regret at k."""
+    ev = df_eval[df_eval["split"] == split] if "split" in df_eval.columns else df_eval
+    if ev.empty:
+        raise ValueError(f"evaluate() output has no rows for split {split!r}")
+    if not (ev["within"] == target).all():
+        raise ValueError(f"evaluate() was run with within={sorted(ev['within'].unique())}, not target={target}")
+    for m, g in ev.groupby("method"):
+        missing = sorted(set(RQ4_BUDGETS) - set(g["k"]))
+        if missing:
+            raise ValueError(f"{m}: evaluate() did not run k = {missing[:5]}{'...' if len(missing) > 5 else ''}; "
+                             f"use budgets=RQ4_BUDGETS")
+    ev = ev[ev["k"] <= RQ4_K_MAX]
+    rows = []
+    for m, g in ev.sort_values("k").groupby("method", sort=False):
+        hit = g[g["share_within"] >= share]
+        k = float(hit["k"].iloc[0]) if len(hit) else math.inf
+        med = g[g["regret_median"] <= target]
+        at = hit.iloc[0] if len(hit) else None
+        rows.append({"method": m, "k": k,
+                     "k_median": float(med["k"].iloc[0]) if len(med) else math.inf,
+                     "regret_median_at_k": at["regret_median"] if at is not None else math.nan,
+                     "regret_p90_at_k": at["regret_p90"] if at is not None else math.nan})
+    return pd.DataFrame(rows)

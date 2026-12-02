@@ -132,16 +132,19 @@ MXFP4 GEMM first, both L2 regimes; then the other families and recipes.
 
 The GEMM sweep is overnight (~16.5 h for both recipes): it runs under a 21 h
 budget rule (decision D41) that starts the next recipe only if the time left
-exceeds 1.2x its estimate. Start it in tmux:
+exceeds 1.2x its estimate. Start it in tmux, inside a user scope that survives an
+out-of-memory kill of one process (D44; systemd's default stops the whole scope):
 
 ```bash
-python scripts/run_gemm_budget.py > results/logs/gemm_budget_$(date +%F).log 2>&1
+systemd-run --user --scope -p OOMPolicy=continue \
+    python scripts/run_gemm_budget.py > results/logs/gemm_budget_$(date +%F).log 2>&1
 python scripts/run_spread.py --family quant     --recipes mxfp4-rn nvfp4-rn
 python scripts/run_spread.py --family had_quant --recipes mxfp4-rn-h32 nvfp4-rn-h16
 python scripts/analyze_spread.py results/*.csv
 ```
 
 Clocks stay unlocked. Long runs go in tmux with output to `results/logs/`.
+`run_spread.py` times each shape in its own process (D44); `--in-process` turns that off.
 
 Run one family per process: a CUDA fault (illegal address) poisons the context
 for the rest of the run, and runs resume where they stopped. The gate

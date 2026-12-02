@@ -35,3 +35,11 @@ def test_estimate_uses_the_measured_rate_when_slower():
     assert B.estimate_h(2116, fast) == proj                               # never below the projection
     assert B.estimate_h(2116, slow) == pytest.approx(10.0 / 2080 * 2116)  # measured rate wins
     assert B.estimate_h(2116, [{"status": "failed rc=1", "configs": 2080, "hours": 30.0}]) == proj
+
+
+def test_estimate_scales_a_resumed_recipe_to_all_its_shapes():
+    """D44: a recipe resumed with 2 of 52 shapes done measured 50/52 of its work."""
+    part = [{"status": "done", "configs": 2080, "hours": 10.0, "shapes_total": 52, "shapes_timed": 50}]
+    assert B.estimate_h(2080, part) == pytest.approx(10.0 * 52 / 50)
+    none_timed = [{"status": "done", "configs": 2080, "hours": 0.01, "shapes_total": 52, "shapes_timed": 0}]
+    assert B.estimate_h(2080, none_timed) == B.projection_h(2080)

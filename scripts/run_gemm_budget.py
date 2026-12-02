@@ -1,14 +1,15 @@
 """The overnight GEMM sweep under a time budget (decision D41, the user's rule).
 
-    # in tmux, at 23:00
-    python scripts/run_gemm_budget.py > results/logs/gemm_budget_$(date +%F).log 2>&1
+    # in tmux, at 23:00; the scope keeps this runner alive if the kernel kills one child (D44)
+    systemd-run --user --scope -p OOMPolicy=continue \
+        python scripts/run_gemm_budget.py > results/logs/gemm_budget_$(date +%F).log 2>&1
 
 Rule:
   * the first recipe always runs;
   * before each next recipe: remaining = budget - elapsed since the start; run it only if
     remaining > margin x estimate(next recipe), otherwise stop (the rest waits for another night);
   * estimate(next) = max(projection from the D38 pilot, the measured time of the recipes already
-    run, scaled by config count).
+    run, scaled by config count, and by shapes_total / shapes_timed for a recipe that resumed).
 Each recipe runs as its own run_spread.py process (a CUDA fault can poison the context); a crashed
 process is restarted, and the sweep resumes where it stopped (up to --retries restarts per recipe).
 Every decision is printed with its numbers, and written to <out>_budget.json.
@@ -40,11 +41,16 @@ def decide(budget_h: float, elapsed_h: float, estimate_h: float, margin: float) 
 
 
 def estimate_h(n_configs: int, done: list[dict]) -> float:
-    """max(projection, measured hours per config of the recipes already run x n_configs)."""
+    """max(projection, measured hours per config of the recipes already run x n_configs).
+
+    A recipe that resumed with some shapes already timed measured only part of its work:
+    its hours are scaled up to the whole shape set (shapes_total / shapes_timed, D44)."""
     est = projection_h(n_configs)
     for d in done:
         if d["status"] == "done" and d["configs"] > 0:
-            est = max(est, d["hours"] / d["configs"] * n_configs)
+            timed, total = d.get("shapes_timed", 0), d.get("shapes_total", 0)
+            full = d["hours"] * (total / timed if timed > 0 and total > 0 else 1.0)
+            est = max(est, full / d["configs"] * n_configs)
     return est
 
 
@@ -59,10 +65,16 @@ def main():
     args = ap.parse_args()
 
     from fp4cost.backends import get_backend
-    from run_spread import parse_recipe
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import remaining_shapes
+    from fp4cost.shapes import gemm_shapes
+    from run_spread import default_out, parse_recipe
 
     be = get_backend("triton")
     n_cfg = {t: len(be.config_space("gemm", parse_recipe(t))) for t in args.recipes}
+    dev = device_info()
+    shapes = gemm_shapes(dev.sm_count)
+    csv_out = args.out or default_out(be.name, "gemm", dev)
     t0 = time.time()
     done = []
     log_path = (args.out or "results/triton_gemm").removesuffix(".csv") + "_budget.json"
@@ -92,6 +104,8 @@ def main():
             continue
         cmd = [sys.executable, os.path.join(os.path.dirname(__file__), "run_spread.py"), "--family", "gemm",
                "--recipes", tag] + (["--out", args.out] if args.out else [])
+        rec["shapes_total"] = len(shapes)
+        rec["shapes_timed"] = remaining_shapes(csv_out, be, "gemm", parse_recipe(tag).tag(), shapes)
         ts = time.time()
         rc = None
         for attempt in range(args.retries + 1):

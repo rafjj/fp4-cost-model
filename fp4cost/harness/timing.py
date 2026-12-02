@@ -179,12 +179,16 @@ def _attribute_kernels(prof, n: int, device_events=None):
     and C++ extensions bypass that), so kernels are assigned by time instead: a kernel belongs
     to sample i if it starts inside sample i's window on the GPU timeline.
     """
+    evs = None
     try:
         evs = (device_events or _device_events_kineto)(prof)
-        if evs is None:
-            evs = _device_events_fe(prof)
     except Exception:
-        return None
+        evs = None  # e.g. a torch release that renamed the raw-results API: use the old path
+    if evs is None:
+        try:
+            evs = _device_events_fe(prof)
+        except Exception:
+            return None
     windows = {}
     kernels = []
     for name, start, end in evs:

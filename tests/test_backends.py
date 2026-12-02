@@ -655,3 +655,61 @@ def test_run_spread_runs_each_shape_in_its_own_process(tmp_path):
     df = pd.read_csv(out)
     n_shapes = len(df.drop_duplicates(["shape_M", "shape_K"]))
     assert n_shapes == 3 and r.stdout.count("of 3 left") + r.stdout.count("of 2 left") == 2
+
+
+def test_shape_order_is_one_fixed_permutation_of_the_whole_list():
+    """D44: the order does not depend on what is done; a fresh run keeps the single-process order."""
+    import random
+
+    from fp4cost.harness.sweep import shape_order
+    from fp4cost.shapes import gemm_shapes
+    shapes = gemm_shapes(36)
+    old = list(shapes)
+    random.Random(0).shuffle(old)          # the single-process sweep's order (fresh run, no subsample)
+    assert shape_order(shapes, 0) == old
+    assert shape_order(shapes, 0) == shape_order(list(shapes), 0)
+
+
+def test_schedule_order_differs_between_blocks_and_ignores_process_history():
+    """D44: two shapes (or two attempts) never share a sample order; the same block always gets
+    the same order, whatever ran before it."""
+    from fp4cost.harness.sweep import schedule_rng
+    sched = list(range(2080)) * 30
+    def order(shape, attempt=1, recipe=MX):
+        s = list(sched)
+        schedule_rng(0, recipe, shape, attempt).shuffle(s)
+        return s
+    a, b = {"M": 1, "N": 4096, "K": 4096}, {"M": 16, "N": 4096, "K": 4096}
+    same = lambda x, y: sum(p == q for p, q in zip(x, y)) / len(x)  # noqa: E731
+    assert order(a) == order(a)
+    assert same(order(a), order(b)) < 0.01 and same(order(a), order(a, 2)) < 0.01
+    assert same(order(a), order(a, recipe=NV)) < 0.01
+
+
+def test_sidecar_files_never_replace_the_results_csv():
+    import importlib.util
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    spec = importlib.util.spec_from_file_location("run_spread", os.path.join(root, "scripts", "run_spread.py"))
+    rs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rs)
+    assert rs.sidecar("results/x.csv", "_device.json") == "results/x_device.json"
+    for out in ("results/x", "results/x.tsv", "a.csv.d/x"):
+        assert rs.sidecar(out, "_t.json") != out
+
+
+@gpu
+def test_sweep_skip_shapes_moves_on(tmp_path, backend):
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, next_shape, sweep
+    fam = _family(backend, ("gemm", "quant"))
+    _need(backend, fam)
+    shapes = [SHAPES[fam], {**SHAPES[fam], "M": 256}]
+    cfgs, out = _small_configs(backend, fam, MX, 1), str(tmp_path / "t.csv")
+    first = next_shape(out, backend, fam, MX.tag(), shapes, 0)
+    key = tuple(int(first[k]) for k in ("M", "N", "K") if k in first)
+    opts = SweepOptions(reps=4, warmup=1, warmup_min_s=0, cooldown=False, max_shapes=1, skip_shapes=(key,))
+    sweep(fam, MX, shapes, cfgs, device_info(), out, opts, backend=backend)
+    df = pd.read_csv(out)
+    assert len(df) == 1 and int(df["shape_M"].iloc[0]) != first["M"]
+    assert next_shape(out, backend, fam, MX.tag(), shapes, 0) is first   # still to do, without the skip
+    assert next_shape(out, backend, fam, MX.tag(), shapes, 0, skip=(key,)) is None

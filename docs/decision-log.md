@@ -71,7 +71,7 @@ exists, and every change is recorded here.
 | D41 | 2026-12-01 | Scale layout as a measured knob (GEMM row/swz/swz_atom: 2080/2116 configs; quantizer row/swz); overnight GEMM sweep under the user's 21 h budget rule (next recipe only if time left > 1.2 x estimate); replaces D39's 10 h ceiling | built |
 | D42 | 2026-12-01 | RQ5 defined (transfer across backends over common physics features; within-phase spread rho as a secondary criterion); RQ4/RQ5 count calibration shapes N_cal separately from the selection budget k; one transfer_verdict over N_cal | built |
 | D43 | 2026-12-01 | Day-to-day reproducibility: fixed panel (oracle, static, 5 time quantiles x 3 quick shapes per family/recipe) re-timed on 2-3 other nights; verdict on within-run-ratio drift vs split-half noise and p90 <= 2.5% | built |
-| D44 | 2026-12-02 | Overnight GEMM run killed out of RAM; kernel attribution reads raw Kineto events (bit-identical), one process per shape, T_base carried between them | built |
+| D44 | 2026-12-02 | Overnight GEMM run killed out of RAM; kernel attribution reads raw Kineto events (bit-identical), one process per shape (fixed shape order, per-block sample order, T_base carried), OOM-tolerant launch scope | built |
 
 ---
 
@@ -2301,11 +2301,15 @@ would not bound the run. `--in-process` keeps the old behaviour.
   so the cooldown target means what it did.
 - **Re-timing** (clock rule) runs in the child that times the last shape,
   as before at the end of the run.
-- **Shape order** stays random but differs from a single-process run: each
-  child shuffles the remaining shapes with the fixed seed and takes the first.
-  A resumed run already had that property.
-- A child that exits cleanly without timing a shape (e.g. its input did not
-  fit in GPU memory) stops the recipe with exit code 3 instead of looping.
+- **Shape order:** one fixed permutation of the whole shape list
+  (`shape_order`, seed 0); each child takes the first shape not done. A
+  fresh run has exactly the single-process order (last night's: 4096x28672,
+  then 32x4096, ...), and a resume keeps it.
+- **Sample order within a block:** its own generator per (seed, recipe,
+  shape, attempt) (`schedule_rng`).
+- A child that exits cleanly without timing its shape (e.g. its input does
+  not fit in GPU memory) gets that shape skipped from then on, as the
+  single-process sweep skipped it; the run goes on.
 - Cost: a process start and loading the configs from the disk cache per
   shape. A whole cached shape took 80 s in-process, so this is at most
   about a minute per shape; to be read off tonight's log.
@@ -2318,12 +2322,80 @@ would not bound the run. `--in-process` keeps the old behaviour.
 - End to end: `run_spread.py --family gemm --quick` ran 3 shapes as 3
   children, each resuming after the last.
 
-**Not changed:** the gate, thresholds, timing protocol, reps, the order of
-samples within a shape, what is measured.
+**Review (same day, before the restart).** A full check of the change found
+four problems, all fixed before any data was taken with it:
+1. **Identical sample orders across shapes.** The first version kept one
+   generator per process, so every child started from the same state: with
+   52 or 51 shapes left, the (config, rep) order came out identical at all
+   62,400 positions (`random.shuffle` uses one draw per element whatever
+   the list length). The same configs would then sit early or late in every
+   block, and any drift within a block would bias them the same way on
+   every shape, which RQ3 and RQ4 would read as a real cross-shape effect.
+   Fixed by the per-block generator above.
+2. **Shape order followed the list.** Reshuffling what is left from the same
+   seed gave runs like M = 16, 32, 64, 128 and 512 ... 8192 back to back
+   (correlation 0.35 with list position), lining up the time of night with
+   shape families. Fixed by the fixed permutation.
+3. **No-progress stop.** A shape that could not be set up stopped the recipe
+   (exit 3); the budget runner would retry it 3 times and never reach NVFP4.
+   Now skipped, as before.
+4. **Sidecar paths.** `out.replace(".csv", ...)` returns `out` itself when
+   `--out` has no `.csv`; the new code would then have deleted the results
+   CSV (thermal file), and the old code overwrote it with the device JSON.
+   Both now use `sidecar()` (`os.path.splitext`).
 
-**Tests:** 321 passed, 2 skipped (`results/logs/pytest_d44.log`). New:
-the identity test above; `max_shapes` with T_base carried over;
-`run_spread.py` running a quick quantizer sweep as one process per shape.
+Also changed in the review:
+- The raw-Kineto path falls back to the `FunctionEvent` path if it raises (a
+  future torch), instead of falling back to the CUDA-event timer for the
+  block.
+- **Budget rule (D41):** a recipe that resumes with shapes already timed
+  measures only part of its work; its hours are now scaled by
+  shapes_total / shapes_timed before estimating the next recipe.
+- **Launch:** systemd's default OOM policy stops the whole scope when the
+  kernel kills one process, which is why last night left no log line. The
+  run now starts in a user scope with `OOMPolicy=continue` (no sudo; README,
+  `run_gemm_budget.py`): a killed child returns an exit code, and the budget
+  runner logs it and retries.
+
+**Does a fresh process per shape change the measurements?** The same full
+shapes, 2080 configs, 30 reps, no cooldown (diagnostic runs; the logs are
+`results/logs/memprobe*_2026-12-02.log` and `consistency_*_2026-12-02.log`).
+Ratio drift is |log| of t / t(fastest) between two runs, what every verdict
+is built on:
+
+| comparison | ratio drift median / p90 | within-5% sets (Jaccard) | raw shift |
+|---|---|---|---|
+| o_proj M=1, fresh vs fresh (3 pairs) | 0.22-0.32% / 0.64-0.76% | 0.92-0.96 | +0.02 to +0.10% |
+| qkv M=1, 2nd shape in a process vs fresh | 0.33% / 0.82% | 0.92 | -0.44% |
+| 32x4096x4096, last night vs fresh this morning | 0.72% / 1.72% | 0.89 | +0.30% |
+
+- In-process vs fresh is at the level of run-to-run noise; the raw shift
+  is a uniform offset that cancels in ratios. No sign the process model
+  touches the verdicts.
+- Last night's shape vs this morning is 2-3x that noise. Its timing loop
+  took the same time (57 s); the swapping hit only attribution, after the
+  samples (110 s vs 7 s). The re-time ran without cooldown, starting at 56 C
+  against 43 C, on another day: this is the day-to-day effect D43 measures,
+  and it is within D43's 2.5% p90 bound. An early, informal D43 data point.
+
+**Effect on the RQs and earlier decisions.** None by design: blocks are
+still one shape each, with the same checks (D26, D32), cooldown (D34, T_base
+carried across processes), warm-up and clock rule (D14), CUPTI timing (D17)
+and randomized order; the crash handling of D28 is unchanged (a lost
+context ends the child; the restart resumes without the config). The
+pilot's projection (D38/D39) does not include the process start and the
+kernel load from the disk cache per shape; the budget rule uses measured
+hours for the second recipe, so the cost is counted where it matters.
+
+**Not changed:** the gate, thresholds, timing protocol, reps, what is
+measured.
+
+**Tests:** 326 passed, 2 skipped (`results/logs/pytest_d44_review.log`).
+New: the identity test above; `max_shapes` with T_base carried over;
+`run_spread.py` running a quick quantizer sweep as one process per shape;
+the fixed shape order (equal to the single-process order); distinct sample
+orders per shape, recipe and attempt; `skip_shapes`; sidecar paths never
+equal to the CSV; the budget estimate of a resumed recipe.
 
 **Status.** Built. The overnight run restarts with it.
 
@@ -2462,6 +2534,11 @@ the identity test above; `max_shapes` with T_base carried over;
   Measured where the memory went (profiler event objects, compiler memory
   never freed); attribution now reads raw Kineto events, verified identical
   on a full 62,400-sample shape; each shape runs in its own process (D44).
+- Review of D44 (user's request): found and fixed identical sample orders
+  across child processes, list-ordered shapes, a stop on unset-up shapes,
+  and sidecar paths that could clobber the CSV; budget estimate scaled for
+  resumed recipes; OOM-tolerant launch scope. Measured fresh-process vs
+  in-process timing: at run-to-run noise.
 
 ---
 

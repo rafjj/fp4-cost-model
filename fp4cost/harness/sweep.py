@@ -109,6 +109,9 @@ class SweepOptions:
     # JSON file carrying T_base (the cooldown guard's lowest temperature, D34) from one process
     # of a run to the next; None keeps it in this process only.
     thermal_file: str | None = None
+    # shape keys (M, N, K) or (M, K) left out of this call: shapes a process could not set up
+    # (e.g. the input does not fit in GPU memory), so the next process moves on (D44)
+    skip_shapes: tuple = ()
 
 
 # --------------------------------------------------------------------------- #
@@ -295,13 +298,18 @@ def sweep(
     if opts.max_configs and len(configs) > opts.max_configs:
         configs = rng.sample(configs, opts.max_configs)
 
+    # Shape order: one fixed random permutation of the whole shape list, and the shapes not done
+    # yet in that order. A run split over processes (D44) or resumed after a crash therefore
+    # keeps the order of an uninterrupted run, instead of reshuffling what is left each time:
+    # reshuffling from the same seed follows the list order and lines up time of night with
+    # shape families.
     done, crashed = _done_shapes(out_csv, fields, backend.name, family, recipe.tag())
-    todo = [s for s in shapes if _shape_key(s) not in done]
+    skip = {tuple(k) for k in opts.skip_shapes}
+    todo = [s for s in shape_order(shapes, opts.seed) if _shape_key(s) not in done and _shape_key(s) not in skip]
     if done:
         print(f"resuming: {len(done)} shapes already in {out_csv}, {len(todo)} to go")
-    rng.shuffle(todo)
     ctx = dict(family=family, recipe=recipe, dev=dev, opts=opts, backend=backend,
-               telemetry=telemetry, flusher=flusher, rng=rng, out_csv=out_csv, fields=fields,
+               telemetry=telemetry, flusher=flusher, out_csv=out_csv, fields=fields,
                thermal=thermal)
 
     def runnable(shape):
@@ -328,7 +336,7 @@ def sweep(
 
 
 def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts, backend, telemetry, flusher,
-                   rng, out_csv, fields, thermal=None):
+                   out_csv, fields, thermal=None):
     t0 = time.time()
     setup = _setup_quant if family in ("quant", "had_quant") else _setup_gemm
 
@@ -404,7 +412,7 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
     _sync()
     warm = _warm_up(run, legal, flusher, telemetry, opts, dev.max_sm_clock_mhz) if legal else {"s": 0.0, "ok": True}
     schedule = [cfg for cfg in legal for _ in range(opts.reps)]
-    rng.shuffle(schedule)
+    schedule_rng(opts.seed, recipe, shape, attempt).shuffle(schedule)
     readings = {c: [] for c in legal}
     tel = [telemetry.sample()]
     temp_timing_start = tel[0].get("temp_c", -1)
@@ -650,6 +658,30 @@ def _shapes_to_retime(out_csv, backend, family, recipe_tag, gpu, shapes) -> list
     return out
 
 
+def shape_order(shapes: list[dict], seed: int) -> list[dict]:
+    """The order a run times its shapes in: one fixed random permutation of the whole list
+    (the same as the single-process sweep's order on a fresh run)."""
+    order = list(shapes)
+    random.Random(seed).shuffle(order)
+    return order
+
+
+def next_shape(out_csv, backend, family, recipe_tag, shapes, seed, skip=()) -> dict | None:
+    """The shape a sweep call with max_shapes=1 would time next (None: nothing left)."""
+    done, _ = _done_shapes(out_csv, csv_fields(backend, family), backend.name, family, recipe_tag)
+    skip = {tuple(k) for k in skip}
+    return next((s for s in shape_order(shapes, seed) if _shape_key(s) not in done | skip), None)
+
+
+def schedule_rng(seed: int, recipe: Recipe, shape: dict, attempt: int) -> random.Random:
+    """The RNG that orders a block's (config, rep) samples: seeded by the shape, recipe and attempt,
+    so every block gets its own order whatever ran before it in the process (D44). A generator
+    carried from shape to shape gave identical orders to shapes timed in separate processes, so
+    the same configs would sit early (or late) in every block, and any drift within a block
+    would bias them the same way on every shape."""
+    return random.Random(f"{seed}|{recipe.tag()}|{'x'.join(map(str, _shape_key(shape)))}|a{attempt}")
+
+
 def _read_thermal(path) -> int:
     """T_base carried in from an earlier process of this run (-1 if none)."""
     if not path or not os.path.exists(path):
@@ -664,10 +696,11 @@ def _write_thermal(path, thermal: dict):
             json.dump({"base": thermal.get("base", -1)}, f)
 
 
-def remaining_shapes(out_csv, backend, family, recipe_tag, shapes) -> int:
-    """Shapes of `shapes` with no row yet in out_csv (what a resumed sweep would time)."""
+def remaining_shapes(out_csv, backend, family, recipe_tag, shapes, skip=()) -> int:
+    """Shapes of `shapes` with no row yet in out_csv and not skipped (what a resumed sweep would time)."""
     done, _ = _done_shapes(out_csv, csv_fields(backend, family), backend.name, family, recipe_tag)
-    return sum(_shape_key(s) not in done for s in shapes)
+    skip = {tuple(k) for k in skip}
+    return sum(_shape_key(s) not in done | skip for s in shapes)
 
 
 def _shape_key(shape: dict) -> tuple:

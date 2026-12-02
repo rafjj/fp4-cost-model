@@ -140,7 +140,39 @@ def time_samples(calls, flush: L2Flusher | None, after_each=None, use_cupti: boo
     return [Sample(k[0] if k[1] > 0 else float("nan"), e, k[1]) for k, e in zip(kern, events)]
 
 
-def _attribute_kernels(prof, n: int):
+def _device_events_kineto(prof):
+    """(name, start_us, end_us) of every GPU-side event, read straight from the raw Kineto results.
+
+    Same values as prof.events() (the timestamps are computed exactly as torch builds them, and
+    the same names are dropped), without building one Python FunctionEvent per event: those cost
+    ~40 KB each, several GB for a full shape's 62,400 samples, which ran the overnight sweep out
+    of RAM (decision D44). Returns None if this torch has no raw results to read.
+    """
+    from torch.autograd import DeviceType
+    from torch.autograd.profiler_util import _filter_name
+    res = getattr(getattr(prof, "profiler", None), "kineto_results", None)
+    if res is None:
+        return None
+    t_start = res.trace_start_ns()
+    out = []
+    for ke in res.events():
+        if ke.device_type() != DeviceType.CUDA:
+            continue
+        name = ke.name()
+        if _filter_name(name) or getattr(ke, "is_hidden_event", lambda: False)():
+            continue
+        out.append((name, (ke.start_ns() - t_start) / 1000, (ke.end_ns() - t_start) / 1000))
+    return out
+
+
+def _device_events_fe(prof):
+    """The same list built from prof.events() (the original path; kept to test the lean one)."""
+    from torch.autograd import DeviceType
+    return [(fe.name, fe.time_range.start, fe.time_range.end)
+            for fe in prof.events() if fe.device_type == DeviceType.CUDA]
+
+
+def _attribute_kernels(prof, n: int, device_events=None):
     """Per sample (sum of kernel us, kernel count), from the GPU-side copies of the sample ranges.
 
     PyTorch links ranges only to kernels launched through its own operators (Triton's launcher
@@ -148,20 +180,19 @@ def _attribute_kernels(prof, n: int):
     to sample i if it starts inside sample i's window on the GPU timeline.
     """
     try:
-        from torch.autograd import DeviceType
-        evs = prof.events()
+        evs = (device_events or _device_events_kineto)(prof)
+        if evs is None:
+            evs = _device_events_fe(prof)
     except Exception:
         return None
     windows = {}
     kernels = []
-    for fe in evs:
-        if fe.device_type != DeviceType.CUDA:
-            continue
-        if fe.name.startswith(_RANGE):
-            idx = int(fe.name[len(_RANGE):])
-            windows[idx] = (fe.time_range.start, fe.time_range.end)
+    for name, start, end in evs:
+        if name.startswith(_RANGE):
+            idx = int(name[len(_RANGE):])
+            windows[idx] = (start, end)
         else:
-            kernels.append((fe.time_range.start, fe.time_range.elapsed_us()))
+            kernels.append((start, end - start))
     if len(windows) < n:
         return None
     order = sorted(range(n), key=lambda i: windows[i][0])

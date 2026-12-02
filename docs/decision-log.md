@@ -71,6 +71,7 @@ exists, and every change is recorded here.
 | D41 | 2026-12-01 | Scale layout as a measured knob (GEMM row/swz/swz_atom: 2080/2116 configs; quantizer row/swz); overnight GEMM sweep under the user's 21 h budget rule (next recipe only if time left > 1.2 x estimate); replaces D39's 10 h ceiling | built |
 | D42 | 2026-12-01 | RQ5 defined (transfer across backends over common physics features; within-phase spread rho as a secondary criterion); RQ4/RQ5 count calibration shapes N_cal separately from the selection budget k; one transfer_verdict over N_cal | built |
 | D43 | 2026-12-01 | Day-to-day reproducibility: fixed panel (oracle, static, 5 time quantiles x 3 quick shapes per family/recipe) re-timed on 2-3 other nights; verdict on within-run-ratio drift vs split-half noise and p90 <= 2.5% | built |
+| D44 | 2026-12-02 | Overnight GEMM run killed out of RAM; kernel attribution reads raw Kineto events (bit-identical), one process per shape, T_base carried between them | built |
 
 ---
 
@@ -2240,6 +2241,94 @@ what RQ4 can resolve.
 
 ---
 
+### D44. The overnight run ran out of RAM: leaner attribution, one process per shape
+
+**In short.** The first overnight GEMM run (D41, started 2026-12-01 23:57)
+was killed by the kernel's out-of-memory killer at 01:07, on its third
+shape: the sweep process had reached 14 GB of RAM on a 15 GB machine.
+Two fixes, neither of which changes a measured number: kernel attribution
+reads the profiler's raw events, and each shape runs in its own process.
+
+**What happened.**
+- `journalctl`: the OOM killer took the `run_spread.py` process (14.2 GB
+  resident, 3.8 GB swap). systemd then stopped the whole tmux scope, the
+  budget runner with it, so nothing was logged and no retry ran.
+- Two shapes were done and written (4096x28672x4096 and 32x4096x4096, 2080
+  configs each, all ok, clocks steady at ~2750 MHz). They stay: the new
+  attribution gives the same numbers (below), and the sweep resumes past them.
+
+**Where the memory went** (one full shape, 2080 configs, 62,400 samples,
+`results/logs/memprobe_2026-12-02.log`, resident memory of the process):
+
+| after | RSS |
+|---|---|
+| start of the shape | 0.84 GB |
+| pass 1, compiling the configs | 2.94 GB |
+| CUPTI capture (profiler exit) | 4.89 GB |
+| attribution with `prof.events()` | **10.21 GB** |
+| end of the shape, after gc | 7.25 GB |
+
+- `prof.events()` builds one Python `FunctionEvent` per GPU and CPU event,
+  about 5.3 GB for a full shape, and much of it is never handed back.
+- Compiling: ~2.2 MB per freshly compiled config, held by the compiler in
+  the process. Clearing Triton's cache and `malloc_trim` free none of it;
+  only the end of the process does. Loading a config from the disk cache
+  costs ~0.4 MB.
+- The pilot (D38) never saw this: two shapes, before the layout knob (D41)
+  tripled the config space.
+
+**Fix 1: attribution from the raw Kineto events** (`fp4cost/harness/timing.py`).
+`_device_events_kineto` reads `prof.profiler.kineto_results` directly, with
+the timestamps computed exactly as torch builds them and the same names
+filtered. The old path stays as `_device_events_fe` for testing and as the
+fallback.
+- Same shape again: attribution +0.44 GB instead of +5.3 GB, peak 4.7 GB;
+  a second shape in the same process peaks at 4.7 GB too (no growth).
+  `results/logs/memprobe_lean_2026-12-02.log`.
+- Identity on the full shape: both paths over the same real 62,400-sample
+  profile, **0 samples differ** (same log, `COMPARE` line). Unit test:
+  `test_lean_attribution_matches_function_events_exactly` (real Triton GEMM
+  launches, events and per-sample sums compared with `==`).
+
+**Fix 2: one process per shape** (`scripts/run_spread.py`). The parent runs
+`run_spread.py --child` until every shape of the recipe has rows; each child
+times one shape (`SweepOptions.max_shapes = 1`) and exits, which frees what
+the compiler keeps. NVFP4's 2116 configs are not in the disk cache yet and
+compile fresh in both compile classes (M = 1, M % 16 == 0), so fix 1 alone
+would not bound the run. `--in-process` keeps the old behaviour.
+- **T_base** (D34, the lowest temperature of the run) is carried from child
+  to child in `<out>_<recipe>_thermal.json`, deleted when a new run starts,
+  so the cooldown target means what it did.
+- **Re-timing** (clock rule) runs in the child that times the last shape,
+  as before at the end of the run.
+- **Shape order** stays random but differs from a single-process run: each
+  child shuffles the remaining shapes with the fixed seed and takes the first.
+  A resumed run already had that property.
+- A child that exits cleanly without timing a shape (e.g. its input did not
+  fit in GPU memory) stops the recipe with exit code 3 instead of looping.
+- Cost: a process start and loading the configs from the disk cache per
+  shape. A whole cached shape took 80 s in-process, so this is at most
+  about a minute per shape; to be read off tonight's log.
+- Peak per child, measured: the largest Llama shape (8192x28672x4096)
+  reaches 6.4 GB during pass 1's checks (the host-side reference), freed
+  before timing (1.5 GB); a full timing block adds ~2.5 GB on top of what
+  pass 1 leaves. Worst case: a compile class compiled fresh (~4.6 GB, NVFP4
+  tonight) on that shape, ~11 GB against 15 GB of RAM. Nothing piles up
+  across shapes any more.
+- End to end: `run_spread.py --family gemm --quick` ran 3 shapes as 3
+  children, each resuming after the last.
+
+**Not changed:** the gate, thresholds, timing protocol, reps, the order of
+samples within a shape, what is measured.
+
+**Tests:** 321 passed, 2 skipped (`results/logs/pytest_d44.log`). New:
+the identity test above; `max_shapes` with T_base carried over;
+`run_spread.py` running a quick quantizer sweep as one process per shape.
+
+**Status.** Built. The overnight run restarts with it.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -2367,11 +2456,18 @@ what RQ4 can resolve.
   on different nights at different hours. Panel rule and verdict fixed;
   script built.
 
+### 2026-12-02
+
+- Overnight GEMM run (D41) killed out of RAM at 01:07, two shapes done.
+  Measured where the memory went (profiler event objects, compiler memory
+  never freed); attribution now reads raw Kineto events, verified identical
+  on a full 62,400-sample shape; each shape runs in its own process (D44).
+
 ---
 
 ## Open questions
 
-- None at the protocol level as of D43. Waiting on data: the overnight GEMM
+- None at the protocol level as of D44. Waiting on data: the overnight GEMM
   sweep (D41), then the quantizer sweep, the repro repeats (D43), the
   CUTLASS/CUDA backends (RQ5, D42).
 

@@ -379,6 +379,37 @@ def test_cupti_attributes_kernels_to_each_sample():
 
 
 @gpu
+def test_lean_attribution_matches_function_events_exactly():
+    """D44: reading raw Kineto events must give the same events and the same per-sample sums,
+    bit for bit, as prof.events(), with real Triton GEMM launches (they bypass torch's operators)."""
+    from torch.profiler import ProfilerActivity, profile, record_function
+
+    from fp4cost.harness import timing as tm
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import _setup_gemm
+    be, dev = get_backend("triton"), device_info()
+    recipe = Recipe("mxfp4", "rn", 0, "ocp")
+    run, _check, _meta, _grid = _setup_gemm(be, "gemm", {"M": 16, "N": 512, "K": 512, "source": "t"},
+                                            recipe, dev, 0)
+    cfgs = be.config_space("gemm", recipe)[:3]
+    flush = tm.L2Flusher(32 << 20)
+    for c in cfgs:
+        run(c)
+    n = 60
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        for i in range(n):
+            flush()
+            with record_function(f"{tm._RANGE}{i}"):
+                run(cfgs[i % len(cfgs)])
+            torch.cuda.synchronize()
+    lean, full = tm._device_events_kineto(prof), tm._device_events_fe(prof)
+    assert lean is not None and lean == full
+    a = tm._attribute_kernels(prof, n)
+    b = tm._attribute_kernels(prof, n, device_events=tm._device_events_fe)
+    assert a == b and all(k[1] == 1 for k in a)
+
+
+@gpu
 @pytest.mark.parametrize("timer", ["cupti", "events"])
 @pytest.mark.parametrize("family", ["quant", "gemm"])
 def test_sweep_records_timer_and_kernels_per_call(tmp_path, backend, family, timer):
@@ -583,3 +614,44 @@ def test_sweep_checks_gemm_rows_past_the_first_256(tmp_path, backend):
     assert df.loc[good.key(), "status"] == "ok"
     assert df.loc[bad.key(), "status"] == "wrong", df.loc[bad.key(), "detail"]
 
+
+
+# ------------------------------------------------------------------ process isolation (D44)
+
+@gpu
+def test_sweep_max_shapes_times_one_shape_per_call_and_carries_t_base(tmp_path, backend):
+    from fp4cost.harness.device import device_info
+    from fp4cost.harness.sweep import SweepOptions, remaining_shapes, sweep
+    fam = _family(backend, ("gemm", "quant"))
+    _need(backend, fam)
+    shapes = [SHAPES[fam], {**SHAPES[fam], "M": 256}]
+    cfgs, dev, out = _small_configs(backend, fam, MX, 1), device_info(), str(tmp_path / "t.csv")
+    thermal = tmp_path / "thermal.json"
+    thermal.write_text('{"base": 1}')  # colder than any real reading: must be kept, not replaced
+    opts = SweepOptions(reps=4, warmup=1, warmup_min_s=0, cooldown=False, max_shapes=1,
+                        thermal_file=str(thermal))
+    assert remaining_shapes(out, backend, fam, MX.tag(), shapes) == 2
+    sweep(fam, MX, shapes, cfgs, dev, out, opts, backend=backend)
+    assert remaining_shapes(out, backend, fam, MX.tag(), shapes) == 1
+    df = pd.read_csv(out)
+    assert len(df) == 1 and (df["temp_base"].isin([1, -1])).all()  # -1 only without NVML
+    sweep(fam, MX, shapes, cfgs, dev, out, opts, backend=backend)
+    assert remaining_shapes(out, backend, fam, MX.tag(), shapes) == 0 and len(pd.read_csv(out)) == 2
+    sweep(fam, MX, shapes, cfgs, dev, out, opts, backend=backend)  # nothing left: no new rows
+    assert len(pd.read_csv(out)) == 2
+
+
+@gpu
+def test_run_spread_runs_each_shape_in_its_own_process(tmp_path):
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = tmp_path / "q.csv"
+    r = subprocess.run([sys.executable, os.path.join(root, "scripts", "run_spread.py"), "--family", "quant",
+                        "--recipes", "mxfp4-rn", "--quick", "--max-configs", "2", "--reps", "4", "--no-cooldown",
+                        "--out", str(out)], capture_output=True, text=True, cwd=root)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    assert "one process per shape" in r.stdout
+    df = pd.read_csv(out)
+    n_shapes = len(df.drop_duplicates(["shape_M", "shape_K"]))
+    assert n_shapes == 3 and r.stdout.count("of 3 left") + r.stdout.count("of 2 left") == 2

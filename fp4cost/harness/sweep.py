@@ -17,6 +17,7 @@ checks here are shared, so every backend is held to the same reference.
 from __future__ import annotations
 
 import csv
+import json
 import os
 import statistics
 import random
@@ -100,6 +101,14 @@ class SweepOptions:
     # per-sample telemetry trace (D38 pilot): if set, each timing block also writes
     # <trace_dir>/<recipe>_<shape>_a<attempt>.csv, one row per sample in time order
     trace_dir: str | None = None
+    # process isolation (D44): time at most this many new shapes in this call (None: all of them);
+    # the re-timing pass runs only in the call that leaves no shape to do. run_spread.py runs
+    # each shape in its own process this way, so memory the compiler and profiler never give
+    # back is freed when the process exits.
+    max_shapes: int | None = None
+    # JSON file carrying T_base (the cooldown guard's lowest temperature, D34) from one process
+    # of a run to the next; None keeps it in this process only.
+    thermal_file: str | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -280,6 +289,9 @@ def sweep(
     telemetry = telemetry or Telemetry()
     flusher = L2Flusher(dev.l2_bytes, mode=opts.flush) if opts.l2 == "cold" else None
     thermal = {"base": telemetry.sample().get("temp_c", -1)}
+    carried = _read_thermal(opts.thermal_file)
+    if carried >= 0 and (thermal["base"] < 0 or carried < thermal["base"]):
+        thermal["base"] = carried
     if opts.max_configs and len(configs) > opts.max_configs:
         configs = rng.sample(configs, opts.max_configs)
 
@@ -298,8 +310,13 @@ def sweep(
             print(f"  {_shape_key(shape)}: skipping {len(skip)} config(s) that lost the CUDA context: {sorted(skip)}")
         return [c for c in configs if c.key() not in skip]
 
-    for si, shape in enumerate(todo):
-        _measure_shape(shape, attempt=1, label=f"{si + 1}/{len(todo)}", configs=runnable(shape), **ctx)
+    batch = todo if opts.max_shapes is None else todo[:opts.max_shapes]
+    for si, shape in enumerate(batch):
+        label = f"{si + 1}/{len(batch)}" + (f" of {len(todo)} left" if len(batch) < len(todo) else "")
+        _measure_shape(shape, attempt=1, label=label, configs=runnable(shape), **ctx)
+        _write_thermal(opts.thermal_file, thermal)
+    if len(batch) < len(todo):
+        return  # shapes are left: a later call times them, and the last one re-times
 
     # ---- clock rule: re-time, once, every shape of this run that it rejects
     retime = _shapes_to_retime(out_csv, backend.name, family, recipe.tag(), dev.name, shapes)
@@ -631,6 +648,26 @@ def _shapes_to_retime(out_csv, backend, family, recipe_tag, gpu, shapes) -> list
                                     "source": r.get("shape_source", "")}
         out.append((shape, r["clock_note"]))
     return out
+
+
+def _read_thermal(path) -> int:
+    """T_base carried in from an earlier process of this run (-1 if none)."""
+    if not path or not os.path.exists(path):
+        return -1
+    with open(path) as f:
+        return int(json.load(f).get("base", -1))
+
+
+def _write_thermal(path, thermal: dict):
+    if path:
+        with open(path, "w") as f:
+            json.dump({"base": thermal.get("base", -1)}, f)
+
+
+def remaining_shapes(out_csv, backend, family, recipe_tag, shapes) -> int:
+    """Shapes of `shapes` with no row yet in out_csv (what a resumed sweep would time)."""
+    done, _ = _done_shapes(out_csv, csv_fields(backend, family), backend.name, family, recipe_tag)
+    return sum(_shape_key(s) not in done for s in shapes)
 
 
 def _shape_key(shape: dict) -> tuple:

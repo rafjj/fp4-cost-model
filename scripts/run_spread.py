@@ -9,6 +9,9 @@
     python scripts/run_spread.py --family gemm      --recipes mxfp4-rn nvfp4-rn
 
 Kernels come from --backend (default triton).
+Each shape is timed in its own child process (D44): the Triton compiler and the CUPTI profiler
+keep memory the process never gives back, and one process for the whole space ran out of RAM
+on its third GEMM shape. --in-process keeps everything in this process (tests, debugging).
 Results are appended to results/<backend>_<family>_<gpu>.csv, and the run resumes where
 it stopped if interrupted. Then: python scripts/analyze_spread.py results/*.csv
 """
@@ -17,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -24,7 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fp4cost.analysis import GATE_SET, shape_set  # noqa: E402
 from fp4cost.backends import BACKENDS, get_backend  # noqa: E402
 from fp4cost.harness.device import device_info  # noqa: E402
-from fp4cost.harness.sweep import SweepOptions, sweep  # noqa: E402
+from fp4cost.harness.sweep import SweepOptions, remaining_shapes, sweep  # noqa: E402
 from fp4cost.reference import Recipe  # noqa: E402
 from fp4cost.shapes import gemm_shapes, quant_shapes, quick_shapes  # noqa: E402
 
@@ -56,6 +60,10 @@ def main():
     ap.add_argument("--no-cooldown", action="store_true", help="skip the cooldown guard before each shape (D34)")
     ap.add_argument("--locked-clock", type=int, default=0, metavar="MHZ",
                     help="the clock set with nvidia-smi -lgc, if any: the clock rule's reference")
+    ap.add_argument("--in-process", action="store_true",
+                    help="time every shape in this process instead of one child process per shape (D44)")
+    ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)       # one shape, then exit
+    ap.add_argument("--thermal-file", default=None, help=argparse.SUPPRESS)       # T_base across children
     args = ap.parse_args()
 
     defaults = {"quant": ["mxfp4-rn", "nvfp4-rn"], "had_quant": ["mxfp4-rn-h32", "nvfp4-rn-h16"],
@@ -78,7 +86,8 @@ def main():
         json.dump(dev.as_dict(), f, indent=2)
 
     opts = SweepOptions(reps=args.reps, l2=args.l2, max_configs=args.max_configs, timer=args.timer,
-                        clock_locked_mhz=args.locked_clock, flush=args.flush, cooldown=not args.no_cooldown)
+                        clock_locked_mhz=args.locked_clock, flush=args.flush, cooldown=not args.no_cooldown,
+                        max_shapes=1 if args.child else None, thermal_file=args.thermal_file)
     shapes = gemm_shapes(dev.sm_count) if args.family == "gemm" else quant_shapes(dev.sm_count)
     if args.quick:
         shapes = quick_shapes(shapes)
@@ -89,8 +98,41 @@ def main():
 
     for r in recipes:
         configs = backend.config_space(args.family, r)
-        print(f"\n== {backend.name} / {args.family} / {r.tag()}: {len(shapes)} shapes x {len(configs)} configs -> {out}")
-        sweep(args.family, r, shapes, configs, dev, out, opts, backend=backend)
+        if args.in_process or args.child:
+            if not args.child:
+                print(f"\n== {backend.name} / {args.family} / {r.tag()}: {len(shapes)} shapes x {len(configs)} "
+                      f"configs -> {out}")
+            sweep(args.family, r, shapes, configs, dev, out, opts, backend=backend)
+            continue
+        print(f"\n== {backend.name} / {args.family} / {r.tag()}: {len(shapes)} shapes x {len(configs)} configs "
+              f"-> {out} (one process per shape)", flush=True)
+        rc = run_per_shape(args, r, shapes, backend, out)
+        if rc != 0:
+            sys.exit(rc)
+
+
+def run_per_shape(args, recipe, shapes, backend, out) -> int:
+    """Run this script once per shape (--child) until every shape of the recipe has rows; the
+    child that times the last shape also runs the re-timing pass. Returns the first nonzero exit
+    code, or 3 if a child exits cleanly without timing a shape (it would loop forever)."""
+    thermal = out.replace(".csv", f"_{recipe.tag()}_thermal.json")
+    if os.path.exists(thermal):
+        os.remove(thermal)  # T_base is per run (D34): a new run starts from its own readings
+    cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--recipes", recipe.tag(), "--out", out,
+           "--child", "--thermal-file", thermal]
+    left = remaining_shapes(out, backend, args.family, recipe.tag(), shapes)
+    while True:
+        rc = subprocess.call(cmd)
+        if rc != 0:
+            return rc
+        now = remaining_shapes(out, backend, args.family, recipe.tag(), shapes)
+        if now == 0:
+            return 0
+        if now >= left:
+            print(f"{recipe.tag()}: a child process exited without timing a shape ({now} left); stopping",
+                  flush=True)
+            return 3
+        left = now
 
 
 if __name__ == "__main__":

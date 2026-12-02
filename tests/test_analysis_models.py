@@ -338,8 +338,13 @@ def test_cv_groups_projection_holds_out_all_m():
         cv_groups(df, "random")
 
 
+def _row_only(df):
+    """One layout pipeline (D45): tests about other things use single-context data."""
+    return df[df["cfg_LAYOUT"] == "row"].reset_index(drop=True)
+
+
 def test_evaluate_projection_split():
-    df = synthetic_gemm_sweep(n_configs=10, seed=0)
+    df = _row_only(synthetic_gemm_sweep(n_configs=20, seed=0))
     ev, shapes = evaluate(df, budgets=(1,), splits=("projection",), per_shape=True, score_set=None)
     assert (ev["split"] == "projection").all()
     # every shape is held out exactly once per method and budget
@@ -422,7 +427,7 @@ def _dirty_sweep(seed=4):
     no config ok on every shape, one config ok on only 2 shapes, one shape where everything failed,
     and a fast config x that fails on exactly one shape."""
     rng = np.random.default_rng(seed)
-    df = synthetic_gemm_sweep(n_configs=12, seed=seed).reset_index(drop=True)
+    df = _row_only(synthetic_gemm_sweep(n_configs=24, seed=seed))
     sid = df[["shape_M", "shape_N", "shape_K"]].astype(str).agg("x".join, axis=1)
     shapes, cfgs = sid.unique(), df["config"].unique()
     x, rare = cfgs[0], cfgs[1]
@@ -542,7 +547,7 @@ def test_evaluate_scores_pooled_recipes_per_recipe():
     # oracle came from whichever recipe was faster. nvfp4 here is mxfp4 at 3x the time, so every
     # ratio-based result must be the same for the two recipes.
     from fp4cost.models import evaluate, static_order
-    mx = synthetic_gemm_sweep(seed=0).assign(recipe="mxfp4-rn", backend="triton")
+    mx = _row_only(synthetic_gemm_sweep(seed=0)).assign(recipe="mxfp4-rn", backend="triton")
     nv = mx.assign(recipe="nvfp4-rn")
     for c in ["median_us", "median_a_us", "median_b_us"]:
         nv[c] = nv[c] * 3
@@ -564,3 +569,49 @@ def test_evaluate_scores_pooled_recipes_per_recipe():
     assert np.allclose(pooled.sort_index(), single.sort_index())
     with pytest.raises(ValueError, match="per context"):
         static_order(pd.concat([mx, nv]))
+
+
+def test_layout_pipelines_are_separate_units():
+    """D45: row and swz are separate contexts. Here the swz pipeline is the row one at 3x the time
+    under other config keys: pooled, a cross-pipeline oracle would always be a row config; per
+    pipeline, every ratio-based result is the same in both."""
+    from fp4cost.models import evaluate
+    row = _row_only(synthetic_gemm_sweep(seed=0)).assign(backend="triton")
+    swz = row.assign(cfg_LAYOUT="swz", config=row["config"] + "_swz")
+    for c in ["median_us", "median_a_us", "median_b_us"]:
+        swz[c] = swz[c] * 3
+    ev, rec = evaluate(pd.concat([row, swz], ignore_index=True), budgets=(1, 4), splits=("shape",),
+                       per_shape=True, verbose=False, score_set=None)
+    n_shapes = row[["shape_M", "shape_N", "shape_K"]].drop_duplicates().shape[0]
+    assert (ev["n_shapes"] == 2 * n_shapes).all()
+    rec["pipeline"] = rec["context"].str.split("/").str[2]
+    assert set(rec["pipeline"]) == {"row", "swz"}
+    rec["shape_only"] = rec["shape"].str.split("|").str[1]
+    for m in ["static", "static_fb"]:
+        r = rec[rec["method"] == m].pivot_table(index=["shape_only", "k"], columns="pipeline", values="regret")
+        assert np.allclose(r["row"], r["swz"], equal_nan=True), m
+        assert (r.min() > -0.5).all()           # a cross-pipeline oracle would give about -2/3 or +2
+
+
+def test_gate_is_decided_by_the_swz_pipeline():
+    from fp4cost.analysis import GATE_PIPELINE, spread_table
+    df = synthetic_gemm_sweep(seed=0).assign(backend="triton")
+    t = spread_table(df)
+    llama = t[t["shape_set"] == "llama"]
+    assert set(llama["pipeline"]) == {"row", "swz"}
+    assert llama.set_index("pipeline")["gate_decides"].to_dict() == {"row": False, "swz": True}
+    assert "reported only" in llama.set_index("pipeline").at["row", "note"]
+    assert GATE_PIPELINE == "swz"
+    # data with no swz rows at all (a pre-D41 run) is still decided by what it has
+    old = _row_only(df).drop(columns=["cfg_LAYOUT"])
+    assert spread_table(old).query("shape_set == 'llama'")["gate_decides"].all()
+
+
+def test_layout_table_is_descriptive_per_shape():
+    from fp4cost.analysis import layout_table
+    df = synthetic_gemm_sweep(seed=0).assign(backend="triton")
+    t = layout_table(df)
+    n = df[["shape_M", "shape_N", "shape_K"]].drop_duplicates().shape[0]
+    assert len(t) == n and (t["swz_over_row"] > 0).all()
+    assert np.allclose(t["swz_over_row"], t["best_swz_us"] / t["best_row_us"])
+    assert layout_table(_row_only(df)).empty            # one pipeline: nothing to compare

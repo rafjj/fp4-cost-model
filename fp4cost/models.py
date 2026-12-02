@@ -41,7 +41,7 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
 
 from fp4cost.analysis import (GATE_SET, RQ2_K, RQ2_REGRET, RQ2_ROBUSTNESS_SPLIT, RQ2_SPLIT, RQ4_K_MAX, RQ4_REGRET,
-                              RQ4_SHARE, apply_clock_rule, shape_set, static_ranking)
+                              RQ4_SHARE, apply_clock_rule, shape_set, static_ranking, with_pipeline)
 from fp4cost.features import device_peaks
 from fp4cost.reference import GROUP_SIZE
 
@@ -49,11 +49,11 @@ SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 # What a row's time also depends on besides shape and config (decision D32). A held-out unit in
 # evaluate() is one (context, shape): the same shape under two recipes is two units, each with
 # its own oracle and static default, never mixed.
-CONTEXT_COLS = ["family", "recipe", "l2_mode", "gpu"]
+CONTEXT_COLS = ["family", "recipe", "pipeline", "l2_mode", "gpu"]   # pipeline: the scale layout (D45)
 # Context columns the GBDTs see, as categoricals, so a model trained on pooled recipes can tell
 # them apart (a constant column in single-context data is never split on). The GPU is left to the
 # roofline features.
-CONTEXT_FEATURES = ["family", "recipe", "l2_mode"]
+CONTEXT_FEATURES = ["family", "recipe", "pipeline", "l2_mode"]
 
 
 def _shape_cols(df):
@@ -69,6 +69,7 @@ def _join(df, cols, sep):
 
 
 def context_ids(df: pd.DataFrame) -> pd.Series:
+    df = with_pipeline(df)  # never pool layout pipelines because a frame lacks the column (D45)
     return _join(df, _context_cols(df), "/")         # "x" would clash with "mxfp4"
 
 
@@ -369,7 +370,7 @@ def evaluate(df: pd.DataFrame, budgets=(1, 2, 4, 8, 16), folds: int = 5, seed: i
     for sp in splits:
         if sp not in SPLITS:
             raise ValueError(f"split must be one of {SPLITS}, got {sp!r}")
-    df = apply_clock_rule(df)
+    df = with_pipeline(apply_clock_rule(df))
     df = df[df["status"] == "ok"].reset_index(drop=True)
     splits = sorted(splits, key=lambda sp: sp != RQ2_SPLIT)       # primary first
     tables, records = [], []
@@ -525,10 +526,13 @@ def evaluate_transfer(source: pd.DataFrame, target: pd.DataFrame, n_cal=None, bu
     averaged over seeds (share_within; min and max over seeds alongside) and regret median/p90 over
     every (seed, shape). records: one row per (method, arm, n_cal, seed, k, shape).
     """
-    src = apply_clock_rule(source)
-    src = src[src["status"] == "ok"].reset_index(drop=True)
-    tgt = apply_clock_rule(target)
+    src = with_pipeline(apply_clock_rule(source))
+    tgt = with_pipeline(apply_clock_rule(target))
     tgt = tgt[tgt["status"] == "ok"].reset_index(drop=True)
+    # D45: the source model is trained in the target's layout pipeline (a CUTLASS GEMM reads swz)
+    src = src[(src["status"] == "ok") & src["pipeline"].isin(set(tgt["pipeline"]))].reset_index(drop=True)
+    if src.empty:
+        raise ValueError(f"the source has no rows in the target's pipeline {sorted(set(tgt['pipeline']))}")
     if context_ids(tgt).nunique() != 1:
         raise ValueError("evaluate_transfer() takes one target context; split by recipe first")
     guarded = _halves(tgt)

@@ -94,11 +94,13 @@ class Plot:
 # --------------------------------------------------------------------------- sections
 
 def _group_name(r) -> str:
-    return f'{r["backend"]} · {r["family"]} · {r["recipe"]}' + (f' · {r["regime"]}' if r.get("regime") else "")
+    return (f'{r["backend"]} · {r["family"]} · {r["recipe"]}' + (f' · {r["pipeline"]}' if r.get("pipeline") else "")
+            + (f' · {r["regime"]}' if r.get("regime") else ""))
 
 
 def verdict_cards(spread: pd.DataFrame) -> str:
-    gating = spread[spread["shape_set"].isin([GATE_SET, "unlabelled"])]
+    gating = spread[spread["gate_decides"]] if "gate_decides" in spread else \
+        spread[spread["shape_set"].isin([GATE_SET, "unlabelled"])]
     if gating.empty:
         return '<p class="empty">No Llama-shape groups yet, so there is no gate verdict.</p>'
     cards = []
@@ -480,13 +482,15 @@ def build_report(df: pd.DataFrame, sources: list[str], demo: bool = False, bare:
                 "Breakdown by L2 regime",
                 "Descriptive only, never part of the verdict. speedup: the gate group's static default on this "
                 "regime's shapes. own: the regime's own static default.",
-                table(breakdown, ["backend", "family", "recipe", "shape_set", "regime", "n_shapes", "static_config",
+                table(breakdown, ["backend", "family", "recipe", "pipeline", "shape_set", "regime", "n_shapes",
+                                  "static_config",
                                   "speedup_median", "speedup_p90", "speedup_max", "own_static_config",
                                   "own_speedup_median", "own_speedup_p90", "note"]), "regimes"))
         parts.append(_section("All groups", "The numbers behind the charts above.",
-                              table(spread, ["backend", "family", "recipe", "shape_set", "n_shapes",
+                              table(spread, ["backend", "family", "recipe", "pipeline", "shape_set", "n_shapes",
                                              "n_configs", "static_config", "speedup_median", "speedup_p90",
-                                             "speedup_max", "speedup_median_naive", "gate_pass", "note"],
+                                             "speedup_max", "speedup_median_naive", "gate_pass", "gate_decides",
+                                             "note"],
                                     {"gate_pass": lambda v: "–" if v is None or (isinstance(v, float) and math.isnan(v))
                                      else ("pass" if v else "fail")}), "groups"))
 

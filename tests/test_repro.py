@@ -14,10 +14,13 @@ def sweep():
 
 
 def test_panel_rule(sweep):
+    from fp4cost.analysis import LAYOUT_PIPELINE
     panel = build_panel(sweep, gemm_shapes(36))
-    assert len(panel) == 3                                             # 3 quick shapes x 1 recipe
+    assert len(panel) == 6                                     # 3 quick shapes x 1 recipe x 2 pipelines (D45)
+    lay = sweep.drop_duplicates("config").set_index("config")["cfg_LAYOUT"].map(LAYOUT_PIPELINE)
     for p in panel:
         assert p["configs"][0] == p["oracle"] and p["static"] in p["configs"]
+        assert set(lay[p["configs"]]) == {p["pipeline"]}          # a panel never mixes pipelines
         assert 2 <= len(p["configs"]) <= 7 and len(set(p["configs"])) == len(p["configs"])
     ms = sorted(p["shape"]["M"] for p in panel)
     assert ms[0] == 1 and ms[-1] == 8192

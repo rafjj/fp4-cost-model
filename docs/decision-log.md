@@ -72,6 +72,8 @@ exists, and every change is recorded here.
 | D42 | 2026-12-01 | RQ5 defined (transfer across backends over common physics features; within-phase spread rho as a secondary criterion); RQ4/RQ5 count calibration shapes N_cal separately from the selection budget k; one transfer_verdict over N_cal | built |
 | D43 | 2026-12-01 | Day-to-day reproducibility: fixed panel (oracle, static, 5 time quantiles x 3 quick shapes per family/recipe) re-timed on 2-3 other nights; verdict on within-run-ratio drift vs split-half noise and p90 <= 2.5% | built |
 | D44 | 2026-12-02 | Overnight GEMM run killed out of RAM; kernel attribution reads raw Kineto events (bit-identical), one process per shape (fixed shape order, per-block sample order, T_base carried), OOM-tolerant launch scope | built |
+| D45 | 2026-12-02 | Scale layout is a pipeline contract: row and swz are separate contexts (gate group, oracle, static, random-at-k, RQ1-RQ5); swz_atom stays a load-method knob inside swz; the swz pipeline decides the gate, row is reported; sweep unchanged | built |
+| D46 | 2026-12-02 | Cooldown guard stops at the warm-idle plateau (< 1 C drop in 10 s) as well as at T_base + 5 C; records why it stopped and the fan speed | built |
 
 ---
 
@@ -2404,6 +2406,120 @@ scratch (last night's two shapes archived, user's call).
 
 ---
 
+### D45. The scale layout is a pipeline contract, not a per-config knob
+
+**In short.** The user's critique of D41: in a real pipeline the scale layout
+is fixed by whoever writes the scales (the quantizer), and the GEMM must read
+what it was given, unless a repack kernel is paid for. Pooling `row` and `swz`
+configs in one space lets the per-shape oracle pick a layout a fixed pipeline
+cannot use. Now the **layout pipeline** (`row` or `swz`) is a context, like the
+recipe: gate group, oracle, static default, random-at-k and RQ1-RQ5 are all
+taken within one pipeline. `swz_atom` stays a knob **inside** the swz pipeline:
+same producer contract, different load method, a legitimate per-op choice.
+**The swz pipeline decides the gate** (user's call); row is reported with the
+same numbers. Nothing in the sweep changes.
+
+**Evidence** (last night's archived shapes, full space):
+- 4096x28672x4096: the oracle is a `swz_atom` config; the best `row` config
+  is **1.315x** slower; the best swz per-element config 1.136x.
+- 32x4096x4096: row is the oracle; best swz 1.003x.
+
+So on prefill shapes the pooled oracle could put up to ~1.3x of "config
+choice matters" into the gate that is really the layout contract.
+
+**On the critique's specific points:**
+- *swz_atom illegal on every small tile:* not quite. `swz_atom` configs are
+  never generated where `atom_load_ok` fails, so they are absent, not
+  illegal rows; there are 40 of them (row 1020, swz 1020). They never lowered
+  a static candidate's coverage. Within the swz pipeline they are 40 of
+  1060 configs.
+- *Doubled quantizer space vs random-at-k (D41's own caveat):* settled by the
+  same change: within a pipeline the quantizer space is 185 again.
+- *Separate recipes:* the same idea, implemented as a context column rather
+  than new recipe tags, so that recipe still means the number format (RQ3
+  compares formats within one pipeline) and no sweep or CSV changes.
+
+**Rules, fixed now:**
+- `pipeline` = `LAYOUT_PIPELINE[cfg_LAYOUT]`: row -> row, swz and swz_atom ->
+  swz. Data without `cfg_LAYOUT` takes its backend's pipeline
+  (`BACKEND_PIPELINE`: Triton -> row, the pre-D41 layout); a new backend
+  without either is an error, so it can't be pooled silently. A CUTLASS GEMM
+  writes `cfg_LAYOUT = swz`.
+- **Gate:** `GATE_GROUP` = (backend, family, recipe, pipeline, shape_set);
+  thresholds unchanged. `gate_decides` is true only for the swz pipeline's
+  Llama group. A (backend, family, recipe) with no swz rows at all (pre-D41
+  data) is decided by what it has. The number of looks stays as D35 set it.
+- **RQ2:** units are (context, shape) with the pipeline in the context, so
+  each unit has its own oracle and static default; the verdict pools units of
+  both pipelines, as it pools recipes: both are deployments someone can run.
+- **RQ3:** recipe pairs compared within a pipeline.
+- **RQ4/RQ5:** the transfer source is trained only on the target's pipeline
+  (a swz CUTLASS target never sees a row Triton config); `rq5_sensitivity`
+  likewise. This is what D41 already noted for RQ5.
+- **D43 panel:** one panel per (family, recipe, pipeline).
+- **Models:** `pipeline` is a context feature for the GBDTs (with
+  `cfg_LAYOUT` still a categorical knob).
+- **Cross-pipeline result**, descriptive: best swz vs best row per shape.
+  That is D41's question ("how much does layout matter") without letting it
+  leak into the verdicts. A repack kernel is not modelled.
+
+**Built:** `analysis.py` (`LAYOUT_PIPELINE`, `BACKEND_PIPELINE`,
+`GATE_PIPELINE`, `pipeline_of`, `with_pipeline`, gate group, `gate_decides`,
+RQ3, legality and noise tables, `rq5_sensitivity`, and `layout_table`: best
+swz / best row per shape, printed by `analyze_spread.py`; on last night's two
+archived shapes 0.76x and 1.003x), `models.py` (context,
+features, transfer source), `repro.py`, `scripts/analyze_spread.py`,
+`report.py`. Tests: pipelines as separate units with identical per-pipeline
+results; the gate decided by swz with row reported; a target in two pipelines
+refused; the transfer source never containing row configs for a swz target;
+existing tests that are about other things now use single-pipeline data. 334 passed, 2 skipped
+(`results/logs/pytest_d45_d46.log`). README updated (D44-D46).
+
+**Allowed as a protocol change:** no week-5 data exists (D44 archived the
+partial run). Thresholds unchanged.
+
+**Status.** Built.
+
+---
+
+### D46. The cooldown guard stops at the warm-idle plateau
+
+**In short.** The user's point: the 5060 Ti's fans don't spin below ~50-55 C,
+so after a load the card settles at a warm idle level above T_base + 5 C,
+and the guard (D34) mostly waits out its 45 s cap. Now it also stops once
+the temperature has fallen less than 1 C over the last 10 s. It records what
+ended the wait (`cooldown_stop`: target, plateau, cap, cool, off, no_nvml),
+the temperature at the end (`temp_after_cooldown`), and the fan speed before
+it (`fan_pct_before_cooldown`, a new NVML reading). This is D39's option 2,
+deferred then.
+
+**T_base** is the lowest temperature read in the run, not a cold-boot value:
+the run's first reading after hours idle (32 C last night, 36 C in the pilot).
+That is what makes T_base + 5 unreachable with the fans stopped.
+
+**Evidence:**
+- Last night: after the heavy shape, the guard went from 60 C to 37 C in
+  40.5 s (target); after the light one, from 40 C to the 45 s cap, not
+  reached.
+- Today, on the card (`SweepOptions()` defaults, base 32 C):
+  - after 60 s of full load (70 C, fans 44%): target 37 C reached in 33 s;
+  - after 30 s of light load (56 C, fans 0%): **plateau** at 47 C after
+    13.5 s. The card then sat at 45-44 C for the next 30 s; the old guard
+    would have waited 45 s to reach about the same point.
+- Starting 2-3 C above the true plateau washes out: the die jumps ~16 C within
+  a second of load (D34's cooling curve), so the warm-up sets the timing
+  temperature, and the clock rule still decides validity.
+
+**Effect:** up to ~39 min per recipe of waiting removed; the measurement
+protocol is otherwise unchanged. New CSV columns (tonight's CSV is new).
+
+**Tests:** plateau stop; still waiting while it cools at 1 C/s; stop reasons;
+the new columns in `csv_fields`.
+
+**Status.** Built; in effect from tonight's run.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -2542,12 +2658,28 @@ scratch (last night's two shapes archived, user's call).
   and sidecar paths that could clobber the CSV; budget estimate scaled for
   resumed recipes; OOM-tolerant launch scope. Measured fresh-process vs
   in-process timing: at run-to-run noise.
+- Layout as a pipeline contract (D45, user's critique): row and swz are
+  separate contexts; swz decides the gate. Cooldown plateau stop (D46),
+  measured on the card. D42 small-N_cal critique logged as an open question.
 
 ---
 
 ## Open questions
 
-- None at the protocol level as of D44. Waiting on data: the overnight GEMM
+- **D42, transfer at small N_cal (user's critique, 2026-12-02; arm not chosen
+  yet).** The residual GBDT (100 trees, 15 leaves) fit on 1-2 calibration
+  shapes learns the config response at those shapes (each is fully swept,
+  ~1000 rows) and applies it everywhere: a decode-only calibration can bias
+  prefill shapes and do worse than zero-shot. A global scale/shift, or any
+  slope on shape-level features (log roofline, AI over ridge), is constant
+  within a shape and changes no ranking, so it equals zero-shot exactly. The
+  useful low-capacity baseline acts on config-level features: a ridge with a
+  fixed alpha on tile sizes, waves, tail utilisation, occupancy, registers,
+  shared memory and bytes per CTA, plus their interactions with AI over
+  ridge, and a matching ridge scratch arm. Proposed: the ridge pair decides
+  RQ4/RQ5 and the GBDT pair is reported. Awaiting the user's choice before
+  building.
+- Otherwise none at the protocol level as of D46. Waiting on data: the overnight GEMM
   sweep (D41), then the quantizer sweep, the repro repeats (D43), the
   CUTLASS/CUDA backends (RQ5, D42).
 

@@ -31,7 +31,7 @@ def test_one_gate_row_per_recipe(halves):
     t = spread_table(df)
     assert "regime" not in t.columns and len(t) == 2
     assert set(t["n_shapes"]) == {12}
-    assert tuple(c for c in GATE_GROUP) == ("backend", "family", "recipe", "shape_set")
+    assert tuple(c for c in GATE_GROUP) == ("backend", "family", "recipe", "pipeline", "shape_set")
 
 
 @pytest.mark.parametrize("halves", [False, True])

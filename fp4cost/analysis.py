@@ -113,7 +113,18 @@ THROTTLE_BAD_MASK = sum(THROTTLE_BAD.values())
 
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 GATE_SET = "llama"
-GATE_GROUP = ("backend", "family", "recipe", "shape_set")  # D35: no regime in the gate group
+# D45: the scale layout is a pipeline contract (the quantizer writes it, the GEMM must read it),
+# not a per-op knob, so the gate group, oracle, static default and every RQ are taken within one
+# layout pipeline. swz_atom is a load method inside the swz pipeline (same producer contract).
+LAYOUT_PIPELINE = {"row": "row", "swz": "swz", "swz_atom": "swz"}
+# Data without a cfg_LAYOUT column: Triton runs before D41 read row-major scales. A new backend
+# must write cfg_LAYOUT (a CUTLASS GEMM reads swz) or be listed here.
+BACKEND_PIPELINE = {"triton": "row"}
+# The pipeline that decides the gate (D45, user's call): swz, the layout of cuBLASLt, CUTLASS and
+# QuTLASS and the one RQ5 compares in. row is reported with the same numbers and never decides.
+# A (backend, family, recipe) with no swz data at all (pre-D41 runs) is decided by what it has.
+GATE_PIPELINE = "swz"
+GATE_GROUP = ("backend", "family", "recipe", "pipeline", "shape_set")  # D35: no regime; D45: pipeline
 
 
 def _shape_cols(df: pd.DataFrame) -> list[str]:
@@ -125,8 +136,34 @@ def shape_set(source) -> str:
     return GATE_SET if str(source).startswith("llama") else "stress"
 
 
+def pipeline_of(df: pd.DataFrame) -> pd.Series:
+    """The layout pipeline of each row (D45): row or swz, from cfg_LAYOUT; rows without a layout
+    get their backend's (BACKEND_PIPELINE). Raises for a backend with neither."""
+    backend = df["backend"].fillna("triton") if "backend" in df.columns else pd.Series("triton", index=df.index)
+    lay = df["cfg_LAYOUT"] if "cfg_LAYOUT" in df.columns else pd.Series(np.nan, index=df.index)
+    out = lay.map(LAYOUT_PIPELINE).astype(object)
+    unknown = lay.notna() & out.isna()
+    if unknown.any():
+        raise ValueError(f"unknown scale layouts {sorted(lay[unknown].unique())}; add them to LAYOUT_PIPELINE")
+    missing = out.isna()
+    if missing.any():
+        fill = backend[missing].map(BACKEND_PIPELINE)
+        if fill.isna().any():
+            raise ValueError(f"backends {sorted(backend[missing][fill.isna()].unique())} wrote no cfg_LAYOUT and "
+                             f"have no entry in BACKEND_PIPELINE")
+        out[missing] = fill
+    return out
+
+
+def with_pipeline(df: pd.DataFrame) -> pd.DataFrame:
+    if "pipeline" in df.columns:
+        return df
+    return df.assign(pipeline=pipeline_of(df))
+
+
 def _with_shape_set(df: pd.DataFrame) -> pd.DataFrame:
-    """Adds shape_set, and backend = 'triton' for rows written before the backend column existed."""
+    """Adds shape_set, the layout pipeline (D45), and backend = 'triton' for rows written before
+    the backend column existed."""
     df = df.copy()
     if "shape_source" in df.columns:
         df["shape_set"] = df["shape_source"].map(shape_set)
@@ -135,7 +172,7 @@ def _with_shape_set(df: pd.DataFrame) -> pd.DataFrame:
     if "backend" not in df.columns:
         df["backend"] = "triton"
     df["backend"] = df["backend"].fillna("triton")
-    return df
+    return with_pipeline(df)
 
 
 CLOCK_RUN_KEYS = ["backend", "family", "recipe", "gpu"]
@@ -228,13 +265,19 @@ def spread_table(df: pd.DataFrame, group_cols=GATE_GROUP, clock_rule: bool = Tru
     df = apply_clock_rule(df, clock_rule)
     ok = _with_shape_set(df[df["status"] == "ok"])
     rows = []
+    has_gate_pipe = {k for k, g in ok.groupby(["backend", "family", "recipe"]) if (g["pipeline"] == GATE_PIPELINE).any()}
     for key, g in ok.groupby(list(group_cols)):
         row = {**dict(zip(group_cols, key)), **_spread_one(g)}
         sset = row.get("shape_set")
+        row["gate_decides"] = sset in (GATE_SET, "unlabelled")
         if sset == "unlabelled":
             row["note"] = "; ".join(filter(None, [row["note"], "no shape_source column: gate over all shapes"]))
         elif sset is not None and sset != GATE_SET:
             row["gate_pass"] = None  # stress-test shapes never count toward the gate
+        pipe = row.get("pipeline")
+        if pipe is not None and pipe != GATE_PIPELINE and (row["backend"], row["family"], row["recipe"]) in has_gate_pipe:
+            row["gate_decides"] = False  # D45: reported with the same numbers, the swz pipeline decides
+            row["note"] = "; ".join(filter(None, [row["note"], f"reported only: the {GATE_PIPELINE} pipeline decides"]))
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -345,17 +388,40 @@ def regime_breakdown(df: pd.DataFrame, clock_rule: bool = True) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def layout_table(df: pd.DataFrame, clock_rule: bool = True) -> pd.DataFrame:
+    """D45, descriptive only: per (backend, family, recipe, shape), the best config of each layout
+    pipeline and best swz / best row. How much the layout contract matters, kept out of every
+    verdict (the gate and RQs are taken within one pipeline). No repack kernel is modelled."""
+    ok = _with_shape_set(apply_clock_rule(df, clock_rule))
+    ok = ok[ok["status"] == "ok"]
+    if ok["pipeline"].nunique() < 2:
+        return pd.DataFrame()
+    cols = _shape_cols(ok)
+    keys = ["backend", "family", "recipe"] + cols + ["shape_set"]
+    best = ok.loc[ok.groupby(keys + ["pipeline"])["median_us"].idxmin()]
+    w = best.pivot_table(index=keys, columns="pipeline", values="median_us", aggfunc="min")
+    cfg = best.pivot_table(index=keys, columns="pipeline", values="config", aggfunc="first")
+    if not {"row", "swz"} <= set(w.columns):
+        return pd.DataFrame()
+    out = pd.DataFrame({"best_row_us": w["row"], "best_swz_us": w["swz"],
+                        "row_config": cfg["row"], "swz_config": cfg["swz"],
+                        "swz_over_row": w["swz"] / w["row"]}).dropna(subset=["best_row_us", "best_swz_us"])
+    return out.reset_index()
+
+
 def legality_table(df: pd.DataFrame) -> pd.DataFrame:
     """Status counts per family and recipe: the raw material for the sm_120 legality map."""
     df = _with_shape_set(df)
-    return (df.groupby(["backend", "family", "recipe", "status"]).size().unstack(fill_value=0).reset_index())
+    return (df.groupby(["backend", "family", "recipe", "pipeline", "status"]).size().unstack(fill_value=0)
+            .reset_index())
 
 
 def noise_table(df: pd.DataFrame) -> pd.DataFrame:
     """Relative IQR per group: if this is comparable to the spread, the spread is not trustworthy."""
     ok = _with_shape_set(df[df["status"] == "ok"])
     ok["rel_iqr"] = ok["iqr_us"] / ok["median_us"]
-    return ok.groupby(["backend", "family", "recipe", "regime"])["rel_iqr"].describe(percentiles=[0.5, 0.9]).reset_index()
+    return (ok.groupby(["backend", "family", "recipe", "pipeline", "regime"])["rel_iqr"]
+            .describe(percentiles=[0.5, 0.9]).reset_index())
 
 
 # ---------------------------------------------------------------- success criteria
@@ -403,7 +469,7 @@ def rq3_detail(df: pd.DataFrame) -> pd.DataFrame:
     df = apply_clock_rule(df)
     ok = _with_shape_set(df[df["status"] == "ok"])
     rows = []
-    for (be, fam, regime, sset), g in ok.groupby(["backend", "family", "regime", "shape_set"]):
+    for (be, fam, pipe, regime, sset), g in ok.groupby(["backend", "family", "pipeline", "regime", "shape_set"]):
         guarded = _has_halves(g)
         sel_col, score_col = ("median_a_us", "median_b_us") if guarded else ("median_us", "median_us")
         sel = {r: _times(gr, sel_col) for r, gr in g.groupby("recipe")}
@@ -423,7 +489,8 @@ def rq3_detail(df: pd.DataFrame) -> pd.DataFrame:
                     fb_cfg = cand.idxmin() if len(cand) else None
                     fb_t = dst_score[fb_cfg] if fb_cfg is not None else math.nan
                     rows.append({
-                        "backend": be, "family": fam, "regime": regime, "shape_set": sset, "src": src, "dst": dst,
+                        "backend": be, "family": fam, "pipeline": pipe, "regime": regime, "shape_set": sset,
+                        "src": src, "dst": dst,
                         "shape": "x".join(str(v) for v in (s if isinstance(s, tuple) else (s,))),
                         "src_config": src_cfg, "dst_config": dst_cfg, "legal_under_dst": legal,
                         "src_cfg_us_src": score[src].at[s, src_cfg], "src_cfg_us_dst": t_src_cfg,
@@ -444,7 +511,7 @@ def rq3_table(df: pd.DataFrame, detail: pd.DataFrame | None = None) -> pd.DataFr
     if d.empty:
         return pd.DataFrame()
     rows = []
-    keys = ["backend", "family", "regime", "shape_set", "src", "dst"]
+    keys = [c for c in ["backend", "family", "pipeline", "regime", "shape_set", "src", "dst"] if c in d.columns]
     for key, g in d.groupby(keys):
         legal, illegal = g[g["legal_under_dst"]], g[~g["legal_under_dst"]]
         share = float((legal["slowdown"] > RQ3_SLOWDOWN).mean()) if len(legal) else math.nan
@@ -512,19 +579,22 @@ def rq5_sensitivity(source: pd.DataFrame, target: pd.DataFrame, n_boot: int = 20
 
     Per Llama shape and backend, spread = static / oracle time, each backend scored against its
     own static default (the gate's rule, split-half guarded when available). One (family, recipe)
-    per call. Spearman rho overall, and within phase (decode M <= 64 / prefill) on within-phase
+    per call; the source is taken in the target's layout pipeline (D45). Spearman rho overall, and within phase (decode M <= 64 / prefill) on within-phase
     percentile ranks, so that "decode shapes spread more in both backends" alone cannot make rho
     high. Bootstrap: shapes resampled within phase. overlap = share of the shapes with spread
     >= GATE_MEDIAN in the source that also reach it in the target.
     """
     from scipy.stats import spearmanr
     sp = {}
+    tgt_pipes = set(pipeline_of(target))
     for name, d in (("source", source), ("target", target)):
         d = _with_shape_set(apply_clock_rule(d, clock_rule))
         d = d[(d["status"] == "ok") & (d["shape_set"] == GATE_SET)]
-        groups = d.groupby(["family", "recipe"]).ngroups
+        if name == "source":
+            d = d[d["pipeline"].isin(tgt_pipes)]  # D45: the source is compared in the target's pipeline
+        groups = d.groupby(["family", "recipe", "pipeline"]).ngroups
         if groups != 1:
-            raise ValueError(f"{name}: rq5_sensitivity takes one (family, recipe), got {groups}")
+            raise ValueError(f"{name}: rq5_sensitivity takes one (family, recipe, pipeline), got {groups}")
         sp[name] = _speedups(d)["speedup"]
     j = pd.concat(sp, axis=1).dropna()
     if len(j) < 4:

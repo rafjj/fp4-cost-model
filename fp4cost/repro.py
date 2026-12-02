@@ -48,7 +48,7 @@ def build_panel(df: pd.DataFrame, shapes: list[dict]) -> list[dict]:
     ok = ok[ok["status"] == "ok"]
     q = quick_shapes(shapes)
     out = []
-    for (fam, rec), g in ok.groupby(["family", "recipe"]):
+    for (fam, rec, pipe), g in ok.groupby(["family", "recipe", "pipeline"]):   # D45: per layout pipeline
         cols = _scols(g)
         llama = g[g["shape_set"] == GATE_SET]
         t = llama.pivot_table(index=cols, columns="config", values="median_us", aggfunc="min")
@@ -63,7 +63,7 @@ def build_panel(df: pd.DataFrame, shapes: list[dict]) -> list[dict]:
             n = len(times)
             pick += [times.index[min(n - 1, int(round(qq * (n - 1))))] for qq in REPRO_QUANTILES]
             configs = list(dict.fromkeys(c for c in pick if c in times.index))
-            out.append({"family": fam, "recipe": rec, "shape": {c.removeprefix("shape_"): v for c, v in zip(cols, key)},
+            out.append({"family": fam, "recipe": rec, "pipeline": pipe, "shape": {c.removeprefix("shape_"): v for c, v in zip(cols, key)},
                         "source": s["source"], "oracle": times.index[0], "static": static, "configs": configs})
     return out
 
@@ -88,7 +88,7 @@ def _panel_rows(df: pd.DataFrame, panel: list[dict], run: str) -> pd.DataFrame:
         for c, v in zip(cols, p["shape"].values()):
             g = g[g[c].astype(float) == float(v)]      # families pooled: other columns may be NaN
         for _, r in g.iterrows():
-            rows.append({"run": run, "family": p["family"], "recipe": p["recipe"],
+            rows.append({"run": run, "family": p["family"], "recipe": p["recipe"], "pipeline": p.get("pipeline", "row"),
                          "shape": "x".join(str(v) for v in p["shape"].values()), "config": r["config"],
                          "oracle": p["oracle"], "t": r["median_us"],
                          "t_a": r.get("median_a_us", math.nan), "t_b": r.get("median_b_us", math.nan)})
@@ -99,7 +99,7 @@ def compare(runs: dict[str, pd.DataFrame], panel: list[dict]) -> dict:
     """runs: name -> sweep-format CSV contents (run 0 = the sweep itself). Returns the tables and
     the verdict described in the module docstring."""
     d = pd.concat([_panel_rows(df, panel, name) for name, df in runs.items()], ignore_index=True)
-    key = ["family", "recipe", "shape"]
+    key = ["family", "recipe", "pipeline", "shape"]
     orc = d[d["config"] == d["oracle"]].set_index(key + ["run"])[["t", "t_a", "t_b"]].add_suffix("_orc")
     d = d.join(orc, on=key + ["run"])
     d["ratio"] = d["t"] / d["t_orc"]

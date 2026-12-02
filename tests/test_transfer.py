@@ -54,9 +54,10 @@ def test_common_features_drop_backend_specific_knobs():
 
 
 def _pair(n_configs=12):
-    """Source and a target backend whose times differ per config, but with the same physics."""
+    """Source and a target backend whose times differ per config, but with the same physics. The
+    target reads swizzled scales only, as a CUTLASS GEMM does (D45: one layout pipeline)."""
     src = synthetic_gemm_sweep(n_configs=n_configs, seed=0).assign(backend="triton")
-    tgt = src.copy().assign(backend="cutlass")
+    tgt = src[src["cfg_LAYOUT"].isin(["swz", "swz_atom"])].copy().assign(backend="cutlass")
     rng = np.random.default_rng(1)
     f = dict(zip(tgt["config"].unique(), rng.uniform(0.8, 1.25, tgt["config"].nunique())))
     for c in ("median_us", "median_a_us", "median_b_us"):
@@ -109,5 +110,25 @@ def test_rq5_sensitivity_within_phase():
     lo, hi = out["rho_within_phase_ci"]
     assert lo <= out["rho_within_phase"] <= hi or math.isclose(lo, hi)
     assert out["structure_pass"] == (lo >= RQ5_RHO)
-    same = rq5_sensitivity(src, src.assign(backend="cutlass"), n_boot=200)
+    swz = src[src["cfg_LAYOUT"].isin(["swz", "swz_atom"])]
+    same = rq5_sensitivity(src, swz.assign(backend="cutlass"), n_boot=200)   # source taken in swz too
     assert same["rho"] == pytest.approx(1.0) and same["structure_pass"]
+    with pytest.raises(ValueError, match="pipeline"):
+        rq5_sensitivity(src, src.assign(backend="cutlass"), n_boot=20)       # a target in two pipelines
+
+
+def test_transfer_source_is_taken_in_the_target_pipeline(ev_pair):
+    """D45: a row-major Triton config never trains the model that scores a swz-only target."""
+    import fp4cost.models as M
+    src, tgt, *_ = ev_pair
+    seen = []
+    orig = M.GBDT.fit
+    def spy(self, df):
+        seen.append(set(df["cfg_LAYOUT"]))
+        return orig(self, df)
+    M.GBDT.fit = spy
+    try:
+        evaluate_transfer(src, tgt, n_cal=(0,), folds=3, seeds=1, calib_iter=5)
+    finally:
+        M.GBDT.fit = orig
+    assert seen and all(s <= {"swz", "swz_atom"} for s in seen)

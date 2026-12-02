@@ -176,7 +176,17 @@ def _two_backends():
         rows += [_row("triton", m, "a", 10.0), _row("triton", m, "b", 11.0)]
         ta, tb = (10.0, 30.0) if i % 2 else (30.0, 10.0)
         rows += [_row("cuda", m, "a", ta), _row("cuda", m, "b", tb)]
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    # D45: a backend other than Triton must say which scale layout it reads
+    df["cfg_LAYOUT"] = df["backend"].map({"triton": "row", "cuda": "swz"})
+    return df
+
+
+def test_backend_without_a_layout_is_refused():
+    """D45: rows with no cfg_LAYOUT from a backend with no default pipeline are never pooled."""
+    from fp4cost.analysis import spread_table
+    with pytest.raises(ValueError, match="cfg_LAYOUT"):
+        spread_table(_two_backends().drop(columns="cfg_LAYOUT"))
 
 
 def test_spread_is_per_backend():

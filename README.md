@@ -14,7 +14,12 @@ with their knobs exposed, a measurement harness, the week-5 spread test with
 the gating rule, and a first cut of the RQ2 model comparison. It is meant to be
 read, run and then rewritten as you go.
 
-> **Status (2026-11-24): week 1 in progress on the 5060 Ti.** All quantizer
+> **Status (2026-12-02): week 5 sweep about to restart on the 5060 Ti.**
+> The first overnight GEMM run (2026-12-01) was OOM-killed on its third shape
+> (D44). The fixes are built (D44-D46), last night's partial CSV is in
+> `results/archive/`, and the run restarts tonight from an empty CSV. No
+> timing data counts yet. Earlier status (2026-11-24):
+> **week 1 in progress on the 5060 Ti.** All quantizer
 > recipes match the reference bit-for-bit on the GPU, both GEMM formats (MXFP4
 > and NVFP4) pass and compile to the native block-scaled FP4 MMA
 > (`OMMA.SF...4X` in SASS), and the full test suite passes on the GPU. The
@@ -33,7 +38,7 @@ fp4cost/
   harness/            device info, NVML telemetry, L2 flush, timing, the sweep loop
   shapes.py           Llama-3-8B shapes + wave-boundary shapes for 36 SMs
   features.py         G, occupancy, waves, tail utilisation, roofline, L2 regime
-  analysis.py         RQ1: oracle vs best static config, the gating rule, legality map
+  analysis.py         RQ1: oracle vs best static config, the gating rule, legality map; layout pipelines
   models.py           RQ2: static / random / GBDT / GBDT+physics / wave model, held-out shapes
   report.py           HTML monitor: gate, spread, legality, noise, telemetry charts
   synthetic.py        toy wave-structured simulator, only for developing analysis code
@@ -51,6 +56,15 @@ tests/                reference, kernels (GPU or interpreter), backends + sweep,
 changes only speed is a config knob. Every config must reproduce the reference
 bit-for-bit for round-to-nearest; the harness checks this on every
 (shape, config) and records failures as data.
+
+**Scale layout is a pipeline, not a pooled knob (D45).** Whoever writes the
+scales (the quantizer) fixes their layout, and the GEMM must read what it is
+given. So the layout pipeline, `row` or `swz`, is a context like the recipe:
+the gate, oracle, static default, random-at-k and RQ1-RQ5 are all taken within
+one pipeline, never across. `swz_atom` is a load-method knob inside the `swz`
+pipeline (same layout, loaded as whole atoms). The sweep itself is unchanged
+(it still measures `LAYOUT` = `row`, `swz`, `swz_atom`; D41); the `pipeline`
+column is derived from `cfg_LAYOUT`.
 
 ## Setup
 
@@ -74,7 +88,7 @@ pipeline works end to end.
 |---|---|---|
 | 1-2 | Setup and native-path check | in progress |
 | 3-4 | Knobs and harness | mostly in place (from week 0) |
-| 5 | Spread test, then the **gate** | protocol frozen, not run |
+| 5 | Spread test, then the **gate** | protocol frozen; GEMM run restarts 2026-12-02 |
 | 6-9 | Dataset and models | analysis code ready, no data |
 | 10-11 | Transfer pilot (first thing to cut) | not started |
 | 12 | Write-up | not started |
@@ -120,7 +134,8 @@ Knobs for the MXFP4 GEMM first, then families A and B.
 - ✅ Protocol: split-half noise guard, Llama shapes gate / wave shapes as
   stress test, L2 regimes (breakdown only, D35), clock rule, thresholds and RQ criteria frozen in
   `fp4cost/analysis.py`.
-- ✅ GEMM knobs: tile M/N/K, stages, warps, swizzle (`GROUP_M`).
+- ✅ GEMM knobs: tile M/N/K, stages, warps, swizzle (`GROUP_M`), `EVICT`, and
+  the scale layout `LAYOUT` (D41), read as a pipeline contract (D45).
 - ❌ GEMM knob: split-K.
 - ✅ Quantizer knobs: block size, rows per CTA, warps. ❌ Vector width.
 - Validate `features.py`'s occupancy estimate in Nsight on a handful of configs
@@ -132,8 +147,13 @@ MXFP4 GEMM first, both L2 regimes; then the other families and recipes.
 
 The GEMM sweep is overnight (~16.5 h for both recipes): it runs under a 21 h
 budget rule (decision D41) that starts the next recipe only if the time left
-exceeds 1.2x its estimate. Start it in tmux, inside a user scope that survives an
-out-of-memory kill of one process (D44; systemd's default stops the whole scope):
+exceeds 1.2x its estimate; a recipe that resumes with shapes already timed has
+its hours scaled up to the whole recipe before that estimate (D44). The first
+run (2026-12-01) was OOM-killed on its third shape; its partial CSV is in
+`results/archive/` and the run restarts on 2026-12-02 from an empty CSV. Start
+it in tmux, inside a user scope that survives an out-of-memory kill of one
+process (D44; systemd's default stops the whole scope, and the budget runner
+then logs the killed child and retries):
 
 ```bash
 systemd-run --user --scope -p OOMPolicy=continue \
@@ -144,7 +164,14 @@ python scripts/analyze_spread.py results/*.csv
 ```
 
 Clocks stay unlocked. Long runs go in tmux with output to `results/logs/`.
-`run_spread.py` times each shape in its own process (D44); `--in-process` turns that off.
+`run_spread.py` times each shape in its own child process (D44), which frees
+the memory the compiler keeps; `--in-process` turns that off. Shapes run in one
+fixed order (a seeded permutation, kept on resume), each block has its own
+sample-order seed, and the run's lowest temperature (T_base, below) is carried
+from child to child. Kernel times are read from the profiler's raw Kineto
+events, bit-identical to the old path and far lighter on RAM. A shape that
+cannot be set up (e.g. it does not fit in GPU memory) is skipped and the run
+goes on.
 
 Run one family per process: a CUDA fault (illegal address) poisons the context
 for the rest of the run, and runs resume where they stopped. The gate
@@ -154,8 +181,13 @@ thresholds live in `fp4cost/analysis.py` (`GATE_MEDIAN = 1.15`,
 
 Only the Llama layer shapes decide the gate; wave-boundary and probe shapes are
 reported as a separate `stress` shape set. The gate pools all Llama shapes of a
-(backend, family, recipe), every L2 regime together: 40 GEMM shapes, 20
-quantizer shapes; a family passes if either recipe does. The token counts are
+(backend, family, recipe, **pipeline**), every L2 regime together: 40 GEMM
+shapes, 20 quantizer shapes (D45). The thresholds are unchanged. The **`swz`
+pipeline decides the week-5 gate**; the `row` pipeline is reported with the
+same numbers. (A group with no `swz` rows at all, i.e. pre-D41 data, is decided
+by what it has.) A family passes if either recipe does. The best `swz` vs best
+`row` config per shape is also printed, descriptive only: how much the layout
+matters, kept out of every verdict. The token counts are
 M = 1, 16, 32, 64 (decode, D37) and 128 to 8192 (prefill). A breakdown by L2
 regime is always printed next to it, descriptive only (D35). The oracle is noise-guarded: each
 config's samples are split into interleaved halves (`median_a_us`,
@@ -176,8 +208,13 @@ and `THROTTLE_BAD` in `fp4cost/analysis.py`). While a shape's configs compile,
 the GPU drops to its idle state (P8, about 220 MHz on the 5060 Ti) and needs
 about 0.4 s of load to ramp back up, longer than a small shape's whole timing.
 Before warm-up, a cooldown guard waits (idle) until the GPU is within 5 C of
-the coolest temperature seen in the run, at most 45 s, so every shape starts
-from a similar thermal state (D34; `cooldown_s`, `temp_timing_start`). Then,
+the coolest temperature seen in the run (T_base), at most 45 s, or until it
+reaches the warm-idle plateau (the temperature fell less than 1 C over the last
+10 s; the fans stop below about 50-55 C, so T_base + 5 can be out of reach), so
+every shape starts from a similar thermal state (D34, D46; `cooldown_s`,
+`temp_timing_start`). The CSV records what ended the wait (`cooldown_stop`:
+target, plateau, cap, cool, off, no_nvml), `temp_after_cooldown` and
+`fan_pct_before_cooldown`. Then,
 before timing each shape, the sweep keeps the GPU busy with that shape's
 kernels for at least 1 s and until NVML reports P0-P2 (10 s cap). All configs
 of a shape are then timed together as one block. A block is invalid if, during
@@ -192,11 +229,11 @@ were re-timed or excluded, and repeats the gate without the rule as a
 robustness check.
 
 **Backends are analysed separately.** The gate and RQ1-RQ3 apply per backend,
-and configs are never compared across backends. `run_spread.py --backend`
+and configs are never compared across backends or across layout pipelines. `run_spread.py --backend`
 picks the backend (default `triton`) and writes
 `results/<backend>_<family>_<gpu>.csv`; every row carries a `backend` column.
 
-RQ3 reports a best config that is illegal under the other recipe as a separate
+RQ3 compares recipes within a pipeline. It reports a best config that is illegal under the other recipe as a separate
 outcome (`share_illegal`) and leaves it out of the verdict, but keeps the
 numbers: `results/rq3_detail.csv` has, per shape, the config's time under its
 own recipe, the other recipe's oracle, and the best legal fallback
@@ -232,8 +269,10 @@ oracle (`share_within`), and Kendall tau for each method. It runs two splits
 and prints both tables (decision D23): GroupKFold over (M, N, K) shapes, which
 decides the RQ2 verdict (`RQ2_SPLIT`), and right under it leave-one-(N, K)-out,
 a robustness check for layers never seen that does not affect the verdict. Each
-(family, recipe, L2 mode, GPU, shape) is scored on its own, so pooled recipes are
-never mixed (decision D32). Models train on every shape, but the main columns
+(family, recipe, pipeline, L2 mode, GPU, shape) is scored on its own, so pooled
+recipes and pipelines are never mixed (decisions D32, D45): each unit has its
+own oracle and static default, and the RQ2 verdict pools the units of both
+pipelines, as it pools recipes. Models train on every shape, but the main columns
 score the held-out Llama shapes only, like the gate; the stress shapes are
 reported on the side (`share_within_other`, decision D40). Try it now on toy data:
 
@@ -254,7 +293,8 @@ from scratch. The first thing to cut if the schedule slips. "Within 5%" is
 RQ2's criterion (decision D40): at least 80% of the held-out Llama shapes
 within 5% at k <= 4. The measurements counted are calibration shapes on the
 new card (decision D42): N_cal shapes fully swept, separate from the per-shape
-selection budget k. `models.evaluate_transfer` runs the transfer and scratch
+selection budget k. The transfer source is trained only on the target's
+pipeline (D45). `models.evaluate_transfer` runs the transfer and scratch
 arms over N_cal; `transfer_result` / `transfer_verdict` return pass, fail,
 inconclusive, not_reached or no_room. Median regret and the curve over k are
 diagnostics.
@@ -301,7 +341,9 @@ kernel implementations on the same GPU? Source = the Triton sweep, target =
 CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - (b) Transfer, primary: the RQ4 setup with "card" replaced by "backend".
   Models use backend-agnostic features only (`models.common_features`: shape,
-  output tile, waves, occupancy, resources, bytes, roofline). Transfer = the
+  output tile, waves, occupancy, resources, bytes, roofline). The source is
+  restricted to the target's pipeline: a CUTLASS target reads `swz` scales, so
+  it never sees a `row` Triton config (D45). Transfer = the
   Triton model plus a residual fit on N_cal calibration shapes. Scratch = the
   same model kind fit on those shapes only. Verdict on the smallest N_cal
   reaching RQ2's criterion; transfer must also beat random-at-k and the static
@@ -338,6 +380,11 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - **Occupancy** in `features.py` is theoretical occupancy, following the CUDA
   occupancy calculator and tested against the driver (decision D19). Achieved
   occupancy in Nsight is still to check (weeks 3-4).
+- **Open (D42): transfer at small N_cal.** A residual GBDT fit on 1-2
+  calibration shapes may learn those shapes' response and do worse than
+  zero-shot. A ridge pair (fixed alpha, config-level features) as the deciding
+  arm, with the GBDT pair reported, has been proposed. Not decided and not
+  built; the current code uses the GBDT arms.
 - **The wave model** in `models.py` is a simplified per-config wave-linear
   model, not a reproduction of WaveTune. Read the paper's piecewise-bilinear
   formulation and extend it once real data is in.
@@ -353,6 +400,11 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - [ ] Nsight check of the occupancy estimate (week 3-4)
 - [x] L2 eviction-hint knob for the GEMM (`EVICT`, decision D29)
 - [x] Scale layout knob, row-major vs swizzled 128x4 atoms, for both kernels (`LAYOUT`, decision D41)
+- [x] Layout as a pipeline contract: gate, oracle, static default, RQ1-RQ5 per pipeline, `swz` decides the gate (D45)
+- [x] Overnight OOM fixes: raw Kineto attribution, one process per shape, fixed shape order, scoped launch (D44)
+- [x] Cooldown guard stops at the warm-idle plateau, new CSV columns (D46)
+- [ ] Overnight GEMM run: restarts 2026-12-02 from an empty CSV (the 2026-12-01 partial CSV is in `results/archive/`)
+- [ ] Decide the D42 small-N_cal transfer arm (ridge vs GBDT residual); open
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
 - [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers
 - [ ] `cuda` backend (hand-written), off the critical path

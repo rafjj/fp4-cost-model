@@ -20,7 +20,7 @@ import pandas as pd  # noqa: E402
 
 from fp4cost.analysis import (  # noqa: E402
     GATE_MEDIAN, GATE_P90, GATE_SET, RQ2_K, RQ2_REGRET, RQ2_SHARE, RQ3_SHARE, RQ3_SLOWDOWN, RQ4_MAX_FRACTION,
-    RQ4_REGRET, CLOCK_DROP, clock_table, legality_table, noise_table, rq3_detail, rq3_table, spread_table, regime_breakdown,
+    RQ4_REGRET, CLOCK_DROP, GATE_PIPELINE, layout_table, clock_table, legality_table, noise_table, rq3_detail, rq3_table, spread_table, regime_breakdown,
 )
 
 
@@ -44,9 +44,10 @@ def main():
 
     spread = spread_table(df)
     print(f"\n== Spread vs best static config  (gate: median >= {GATE_MEDIAN} or p90 >= {GATE_P90}) ==")
-    cols = ["backend", "family", "recipe", "shape_set", "n_shapes", "n_configs", "static_config",
+    cols = ["backend", "family", "recipe", "pipeline", "shape_set", "n_shapes", "n_configs", "static_config",
             "speedup_median", "speedup_p90", "speedup_max", "speedup_median_naive", "speedup_p90_naive",
-            "gate_pass", "note"]
+            "gate_pass", "gate_decides", "note"]
+    print(f"  (D45: per layout pipeline; the {GATE_PIPELINE} pipeline decides, the others are reported)")
     print(spread[cols].to_string(index=False))
     raw = spread_table(df, clock_rule=False)
     changed = (raw[["speedup_median", "speedup_p90", "gate_pass"]].reset_index(drop=True)
@@ -57,6 +58,12 @@ def main():
         print(raw[cols].to_string(index=False))
     else:
         print("  (same result without the clock rule)")
+
+    lay = layout_table(df)
+    if not lay.empty:
+        print("\n== Layout pipelines: best swz vs best row per shape (descriptive, never part of a verdict: D45) ==")
+        print(lay.groupby(["backend", "family", "recipe", "shape_set"])["swz_over_row"]
+              .describe(percentiles=[0.1, 0.5, 0.9]).round(3).to_string())
 
     breakdown = regime_breakdown(df)
     if not breakdown.empty:
@@ -76,7 +83,7 @@ def main():
         print("  (share_slower is over shapes where src's best config is legal under dst; illegal shapes are\n"
               "   share_illegal, a separate outcome; share_slower_fallback is for comparison only)")
 
-    gating = spread[spread["shape_set"].isin([GATE_SET, "unlabelled"])]
+    gating = spread[spread["gate_decides"]]
     passed = gating[gating["gate_pass"].astype(bool)]
     print("\nVerdict:")
     if passed.empty:

@@ -137,7 +137,7 @@ class Telemetry:
     def sample(self) -> dict:
         if not self.ok:
             return {"sm_clock_mhz": -1, "mem_clock_mhz": -1, "temp_c": -1, "power_w": -1.0, "throttle": -1,
-                    "pstate": -1}
+                    "pstate": -1, "fan_pct": -1}
         nv, h = self._nv, self._h
         try:
             throttle = nv.nvmlDeviceGetCurrentClocksEventReasons(h)
@@ -147,6 +147,10 @@ class Telemetry:
             pstate = nv.nvmlDeviceGetPerformanceState(h)  # 0 = max performance ... 8+ = idle
         except Exception:
             pstate = -1
+        try:
+            fan = nv.nvmlDeviceGetFanSpeed(h)  # % of max; 0 when the zero-RPM fans are stopped
+        except Exception:
+            fan = -1
         return {
             "sm_clock_mhz": nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM),
             "mem_clock_mhz": nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_MEM),
@@ -154,4 +158,5 @@ class Telemetry:
             "power_w": nv.nvmlDeviceGetPowerUsage(h) / 1000.0,
             "throttle": throttle,
             "pstate": pstate,
+            "fan_pct": fan,
         }

@@ -98,6 +98,9 @@ class SweepOptions:
     cooldown_margin_c: int = 5
     cooldown_floor_c: int = 0
     cooldown_max_s: float = 45.0
+    # plateau (D46): stop waiting once the temperature fell less than this over the last window
+    cooldown_plateau_s: float = 10.0
+    cooldown_plateau_drop_c: int = 1
     # per-sample telemetry trace (D38 pilot): if set, each timing block also writes
     # <trace_dir>/<recipe>_<shape>_a<attempt>.csv, one row per sample in time order
     trace_dir: str | None = None
@@ -470,6 +473,8 @@ def _measure_shape(shape, *, attempt, label, family, recipe, configs, dev, opts,
                "flush_mode": opts.flush if opts.l2 == "cold" else "none",
                "temp_base": cool["base"], "cooldown_target_c": cool["target"], "temp_before_cooldown": cool["temp0"],
                "cooldown_s": round(cool["s"], 2), "cooldown_reached": cool["reached"],
+               "cooldown_stop": cool["stop"], "temp_after_cooldown": cool["temp1"],
+               "fan_pct_before_cooldown": cool["fan0"],
                "temp_timing_start": temp_timing_start,
                "pass1_first_s": round(pass1_t[0], 2) if pass1_t else 0.0,
                "pass1_rest_s": round(sum(pass1_t[1:]), 2), "timing_loop_s": round(loop_s, 2),
@@ -563,33 +568,51 @@ def _warm_up(run, legal, flusher, telemetry, opts, max_clock) -> dict:
             return {"s": elapsed, "ok": ok}
 
 
-_NO_COOL = {"base": -1, "target": -1, "temp0": -1, "s": 0.0, "reached": True}
+_NO_COOL = {"base": -1, "target": -1, "temp0": -1, "temp1": -1, "fan0": -1, "s": 0.0, "reached": True,
+            "stop": "no_nvml"}
 
 
 def _cool_down(telemetry, thermal: dict, opts, dt: float = 0.5) -> dict:
-    """Idle until the GPU is at or below the cooldown target, or opts.cooldown_max_s (decision D34).
+    """Idle until the GPU is at or below the cooldown target, or until it stops cooling, or
+    opts.cooldown_max_s (decisions D34, D46).
 
     The target is max(T_base + margin, floor), T_base the lowest temperature read in this run
-    (thermal["base"], updated here). Every shape then starts its warm-up and timing from a
-    similar thermal state, whatever the previous shape did. No-op without NVML or with
-    opts.cooldown off; costs one NVML reading when the GPU is already cool.
+    (thermal["base"], updated here). Plateau (D46): the 5060 Ti's fans stop below ~50 C, so after
+    a load the card settles at a warm idle level above T_base + 5 and waiting longer changes
+    nothing; the wait ends once the temperature has fallen less than cooldown_plateau_drop_c over
+    the last cooldown_plateau_s. Every shape then starts from the target or that warm-idle level,
+    instead of wherever the cap left it. "stop" says what ended the wait: target, plateau, cap,
+    cool (already at target), off (guard disabled) or no_nvml. No-op without NVML.
     """
-    t = telemetry.sample().get("temp_c", -1)
+    r = telemetry.sample()
+    t = r.get("temp_c", -1)
     if t is None or t < 0:
         return dict(_NO_COOL)
     if thermal.get("base", -1) < 0 or t < thermal["base"]:
         thermal["base"] = t
     base = thermal["base"]
     target = max(base + opts.cooldown_margin_c, opts.cooldown_floor_c)
-    out = {"base": base, "target": target, "temp0": t, "s": 0.0, "reached": t <= target}
+    out = {"base": base, "target": target, "temp0": t, "temp1": t, "fan0": r.get("fan_pct", -1), "s": 0.0,
+           "reached": t <= target, "stop": "cool" if t <= target else "off"}
     if not opts.cooldown or t <= target:
         return out
     t0 = time.time()
+    hist = [(0.0, t)]  # (seconds since t0, temperature)
+    out["stop"] = "cap"
     while time.time() - t0 < opts.cooldown_max_s:
         time.sleep(dt)
         t = telemetry.sample().get("temp_c", -1)
-        if 0 <= t <= target:
-            out["reached"] = True
+        now = time.time() - t0
+        if t < 0:
+            continue
+        out["temp1"] = t
+        if t <= target:
+            out["reached"], out["stop"] = True, "target"
+            break
+        hist.append((now, t))
+        past = [tp for (ts, tp) in hist if ts <= now - opts.cooldown_plateau_s]
+        if past and past[-1] - t < opts.cooldown_plateau_drop_c:
+            out["stop"] = "plateau"
             break
     out["s"] = time.time() - t0
     return out
@@ -738,6 +761,7 @@ _COMMON = ["backend", "family", "recipe", "config", "status", "detail", "l2_mode
            "block_pstate_max", "block_throttle", "block_clock_min", "block_clock_med",
            "block_clock_readings", "block_clock_first", "block_clock_last", "flush_mode", "temp_base",
            "cooldown_target_c", "temp_before_cooldown", "cooldown_s", "cooldown_reached", "temp_timing_start",
+           "cooldown_stop", "temp_after_cooldown", "fan_pct_before_cooldown",
            "pass1_first_s", "pass1_rest_s", "timing_loop_s", "attrib_s"]
 _SHAPE = {"quant": ["shape_M", "shape_K", "shape_source"], "had_quant": ["shape_M", "shape_K", "shape_source"],
           "gemm": ["shape_M", "shape_N", "shape_K", "shape_source"]}

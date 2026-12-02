@@ -49,7 +49,8 @@ def no_sleep(monkeypatch):
 def test_cooldown_noop_when_cool(no_sleep):
     thermal = {"base": 40}
     out = S._cool_down(FakeTel([44]), thermal, S.SweepOptions())
-    assert out == {"base": 40, "target": 45, "temp0": 44, "s": 0.0, "reached": True}
+    assert out == {"base": 40, "target": 45, "temp0": 44, "temp1": 44, "fan0": -1, "s": 0.0, "reached": True,
+                   "stop": "cool"}
 
 
 def test_cooldown_waits_until_target(no_sleep):
@@ -82,6 +83,35 @@ def test_cooldown_gives_up_at_cap(monkeypatch):
     assert not out["reached"] and out["s"] == pytest.approx(5.0)
 
 
+def _fake_clock(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(S.time, "time", lambda: clock[0])
+    monkeypatch.setattr(S.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+
+def test_cooldown_stops_at_the_warm_idle_plateau(monkeypatch):
+    """D46: zero-RPM fans leave the card at a warm idle level above T_base + 5; once the
+    temperature has stopped falling (< 1 C in 10 s) the guard stops waiting."""
+    _fake_clock(monkeypatch)
+    temps = [50, 48, 46, 45, 44, 43] + [42] * 200          # one reading per 0.5 s, plateau at 42 C
+    out = S._cool_down(FakeTel(temps), {"base": 32}, S.SweepOptions())
+    assert out["stop"] == "plateau" and not out["reached"] and out["temp1"] == 42
+    assert out["s"] < 15.0                                  # not the 45 s cap
+
+
+def test_cooldown_keeps_waiting_while_it_still_cools(monkeypatch):
+    _fake_clock(monkeypatch)
+    temps = [60 - i // 2 for i in range(200)]               # -1 C every 1 s: never a plateau
+    out = S._cool_down(FakeTel(temps), {"base": 32}, S.SweepOptions())
+    assert out["stop"] == "target" and out["reached"] and out["temp1"] == 37
+
+
+def test_cooldown_records_why_it_stopped(no_sleep):
+    assert S._cool_down(FakeTel([35]), {"base": 32}, S.SweepOptions())["stop"] == "cool"
+    assert S._cool_down(FakeTel([80]), {"base": 32}, S.SweepOptions(cooldown=False))["stop"] == "off"
+    assert S._cool_down(FakeTel([-1]), {"base": -1}, S.SweepOptions())["stop"] == "no_nvml"
+
+
 def test_cooldown_off_or_no_nvml(no_sleep):
     out = S._cool_down(FakeTel([80]), {"base": 40}, S.SweepOptions(cooldown=False))
     assert out["s"] == 0.0 and not out["reached"]  # recorded, not waited for
@@ -100,7 +130,8 @@ def test_new_columns_in_csv_fields():
     fields = S.csv_fields(get_backend("triton"), "gemm")
     for c in ("flush_mode", "temp_base", "cooldown_target_c", "temp_before_cooldown", "cooldown_s",
               "cooldown_reached", "temp_timing_start", "block_clock_first", "block_clock_last",
-              "pass1_first_s", "pass1_rest_s", "timing_loop_s", "attrib_s"):
+              "pass1_first_s", "pass1_rest_s", "timing_loop_s", "attrib_s",
+              "cooldown_stop", "temp_after_cooldown", "fan_pct_before_cooldown"):
         assert c in fields
 
 

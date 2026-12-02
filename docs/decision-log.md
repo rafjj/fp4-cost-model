@@ -2254,8 +2254,10 @@ reads the profiler's raw events, and each shape runs in its own process.
   resident, 3.8 GB swap). systemd then stopped the whole tmux scope, the
   budget runner with it, so nothing was logged and no retry ran.
 - Two shapes were done and written (4096x28672x4096 and 32x4096x4096, 2080
-  configs each, all ok, clocks steady at ~2750 MHz). They stay: the new
-  attribution gives the same numbers (below), and the sweep resumes past them.
+  configs each, all ok, clocks steady at ~2750 MHz). The user chose to
+  re-time them so the whole sweep comes from one night (review below): the
+  file is in `results/archive/triton_gemm_nvidia_geforce_rtx_5060_ti_2026-12-01_oom_partial.csv`,
+  and tonight's run starts from an empty CSV.
 
 **Where the memory went** (one full shape, 2080 configs, 62,400 samples,
 `results/logs/memprobe_2026-12-02.log`, resident memory of the process):
@@ -2397,7 +2399,8 @@ the fixed shape order (equal to the single-process order); distinct sample
 orders per shape, recipe and attempt; `skip_shapes`; sidecar paths never
 equal to the CSV; the budget estimate of a resumed recipe.
 
-**Status.** Built. The overnight run restarts with it.
+**Status.** Built. The overnight run restarts with it on 2026-12-02, from
+scratch (last night's two shapes archived, user's call).
 
 ---
 

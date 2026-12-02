@@ -344,8 +344,10 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
   output tile, waves, occupancy, resources, bytes, roofline). The source is
   restricted to the target's pipeline: a CUTLASS target reads `swz` scales, so
   it never sees a `row` Triton config (D45). Transfer = the
-  Triton model plus a residual fit on N_cal calibration shapes. Scratch = the
-  same model kind fit on those shapes only. Verdict on the smallest N_cal
+  Triton model plus a residual fit on N_cal calibration shapes, added only on
+  test shapes in a phase the calibration covers (D47). Scratch = the same model
+  kind fit on those shapes only. The GBDT pair decides; a ridge pair is
+  reported alongside. Verdict on the smallest N_cal
   reaching RQ2's criterion; transfer must also beat random-at-k and the static
   default.
 - (b) also has a zero-shot point: N_cal = 0.
@@ -380,11 +382,11 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - **Occupancy** in `features.py` is theoretical occupancy, following the CUDA
   occupancy calculator and tested against the driver (decision D19). Achieved
   occupancy in Nsight is still to check (weeks 3-4).
-- **Open (D42): transfer at small N_cal.** A residual GBDT fit on 1-2
-  calibration shapes may learn those shapes' response and do worse than
-  zero-shot. A ridge pair (fixed alpha, config-level features) as the deciding
-  arm, with the GBDT pair reported, has been proposed. Not decided and not
-  built; the current code uses the GBDT arms.
+- **Transfer at small N_cal (D47).** The GBDT residual decides RQ4/RQ5; a
+  ridge residual and a ridge scratch arm (config-level features, fixed alpha)
+  are reported alongside, to tell overfitting at small N_cal from a lack of
+  transfer. Both residuals are phase-gated: applied only to test shapes in a
+  phase (decode M <= 64 / prefill) a calibration shape covers.
 - **The wave model** in `models.py` is a simplified per-config wave-linear
   model, not a reproduction of WaveTune. Read the paper's piecewise-bilinear
   formulation and extend it once real data is in.
@@ -404,7 +406,7 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - [x] Overnight OOM fixes: raw Kineto attribution, one process per shape, fixed shape order, scoped launch (D44)
 - [x] Cooldown guard stops at the warm-idle plateau, new CSV columns (D46)
 - [ ] Overnight GEMM run: restarts 2026-12-02 from an empty CSV (the 2026-12-01 partial CSV is in `results/archive/`)
-- [ ] Decide the D42 small-N_cal transfer arm (ridge vs GBDT residual); open
+- [x] Transfer at small N_cal: GBDT primary, ridge reported, phase-gated residuals (D47)
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
 - [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers
 - [ ] `cuda` backend (hand-written), off the critical path

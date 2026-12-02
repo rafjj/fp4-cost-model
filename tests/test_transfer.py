@@ -74,8 +74,9 @@ def ev_pair():
 def test_calibration_shapes_never_include_test_shapes(ev_pair):
     src, tgt, ev, rec = ev_pair
     assert set(rec["n_cal"]) == {0, 1, 2, 4}
-    assert set(rec.loc[rec["n_cal"] == 0, "arm"]) == {"transfer", "baseline"}         # no scratch at 0
-    assert set(rec.loc[rec["n_cal"] > 0, "arm"]) == {"transfer", "scratch", "baseline"}
+    assert set(rec.loc[rec["n_cal"] == 0, "arm"]) == {"transfer", "transfer_ridge", "baseline"}  # no scratch at 0
+    assert set(rec.loc[rec["n_cal"] > 0, "arm"]) == {"transfer", "scratch", "transfer_ridge", "scratch_ridge",
+                                                     "baseline"}
     assert (rec.loc[rec["n_cal"] == 0, "seed"] == 0).all()                            # one zero-shot draw
     # every held-out unit is scored once per (method, arm, n_cal, seed, k)
     dup = rec.groupby(["method", "arm", "n_cal", "seed", "k", "shape"]).size()
@@ -86,9 +87,12 @@ def test_calibration_shapes_never_include_test_shapes(ev_pair):
 def test_verdict_from_transfer_table(ev_pair):
     *_, ev, _ = ev_pair
     c = calibration_to_within(ev)
-    assert set(c["arm"]) == {"transfer", "scratch"}
+    assert set(c["arm"]) == {"transfer", "scratch", "transfer_ridge", "scratch_ridge"}
     r = transfer_result(ev, "gbdt_phys")
     assert r["verdict"] in TRANSFER_OUTCOMES and r["n_cal_max"] == ev["n_cal_max"].iloc[0]
+    assert r["decides"] and r["residual"] == "gbdt"                     # D47: the GBDT pair decides
+    rr = transfer_result(ev, "gbdt_phys", residual="ridge")
+    assert not rr["decides"] and rr["verdict"] in TRANSFER_OUTCOMES     # the ridge pair is reported
 
 
 def test_beating_baselines_is_required():
@@ -132,3 +136,41 @@ def test_transfer_source_is_taken_in_the_target_pipeline(ev_pair):
     finally:
         M.GBDT.fit = orig
     assert seen and all(s <= {"swz", "swz_atom"} for s in seen)
+
+
+def test_phase_gating_keeps_zero_shot_where_calibration_has_no_shape(ev_pair):
+    """D47: on a test shape whose phase (decode / prefill) no calibration shape is in, both
+    residual arms rank exactly as the zero-shot model does."""
+    *_, rec = ev_pair
+    zero = rec[(rec["n_cal"] == 0) & (rec["arm"] == "transfer")].set_index(["method", "k", "shape"])["regret"]
+    tr = rec[(rec["n_cal"] > 0) & rec["arm"].isin(["transfer", "transfer_ridge"])]
+    off = tr[tr["residual_applied"] == False]                                      # noqa: E712
+    assert len(off) and len(tr[tr["residual_applied"] == True])                     # noqa: E712  both occur
+    z = zero.reindex(pd.MultiIndex.from_frame(off[["method", "k", "shape"]])).to_numpy()
+    assert np.allclose(off["regret"].to_numpy(), z, equal_nan=True)
+    assert rec.loc[rec["arm"].isin(["scratch", "baseline"]), "residual_applied"].isna().all()
+
+
+def test_share_residual_reported(ev_pair):
+    *_, ev, _ = ev_pair
+    t = ev[ev["arm"].str.startswith("transfer")]
+    assert t["share_residual"].between(0, 1).all()
+    assert (t.loc[t["n_cal"] == 0, "share_residual"] == 0).all()
+    assert ev.loc[~ev["arm"].str.startswith("transfer"), "share_residual"].isna().all()
+
+
+def test_ridge_residual_learns_a_config_effect_from_one_shape():
+    """A linear config-level effect seen on one shape carries to another; a shape-level column
+    that is constant on the calibration rows contributes nothing (D47)."""
+    from fp4cost.models import RidgeResidual, ridge_design
+    df = synthetic_gemm_sweep(n_configs=40, seed=0)
+    key = df[["shape_M", "shape_N", "shape_K"]].astype(str).agg("x".join, axis=1)
+    shapes = key.unique()
+    cal, test = df[key == shapes[0]], df[key == shapes[1]]
+    effect = lambda d: 0.3 * np.log2(d["cfg_BLOCK_M"].astype(float)) - 0.2 * np.log2(d["cfg_BLOCK_N"].astype(float))  # noqa: E731
+    r = RidgeResidual().fit(cal, effect(cal).to_numpy())
+    assert np.corrcoef(r.predict(test), effect(test))[0, 1] > 0.99
+    x = ridge_design(cal)
+    if "log2_ai_over_ridge" in x:
+        j = r.cols.index("log2_ai_over_ridge")
+        assert r.w[j] == 0.0

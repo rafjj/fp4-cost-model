@@ -74,6 +74,7 @@ exists, and every change is recorded here.
 | D44 | 2026-12-02 | Overnight GEMM run killed out of RAM; kernel attribution reads raw Kineto events (bit-identical), one process per shape (fixed shape order, per-block sample order, T_base carried), OOM-tolerant launch scope | built |
 | D45 | 2026-12-02 | Scale layout is a pipeline contract: row and swz are separate contexts (gate group, oracle, static, random-at-k, RQ1-RQ5); swz_atom stays a load-method knob inside swz; the swz pipeline decides the gate, row is reported; sweep unchanged | built |
 | D46 | 2026-12-02 | Cooldown guard stops at the warm-idle plateau (< 1 C drop in 10 s) as well as at T_base + 5 C; records why it stopped and the fan speed | built |
+| D47 | 2026-12-02 | Transfer at small N_cal: GBDT residual stays primary (decides RQ4/RQ5), ridge residual + ridge scratch reported; residuals phase-gated (applied only to test shapes in a phase the calibration covers) | built |
 
 ---
 
@@ -2520,6 +2521,72 @@ the new columns in `csv_fields`.
 
 ---
 
+### D47. Transfer at small N_cal: phase-gated residuals, ridge reported
+
+**In short.** The user's critique of D42: a residual GBDT (100 trees, 15
+leaves) fit on 1-2 calibration shapes can overfit and do worse than
+zero-shot, and without a low-capacity baseline a failure can't be told
+apart from "physics doesn't transfer". **User's call: the GBDT residual stays
+primary** (it decides RQ4/RQ5, same model family as RQ2); a ridge residual
+and a ridge scratch arm are reported alongside. Both residual kinds are
+**phase-gated**: the residual is added only on test shapes in a phase
+(decode, M <= 64, or prefill: RQ5's definition) that some calibration shape
+is in; the others keep the zero-shot prediction.
+
+**How we got here:**
+- Each calibration shape is fully swept (~1000 rows), so at N_cal = 1 the
+  GBDT does not fit one point; it fits the config response at one shape and
+  applies it to every test shape. A constant offset is harmless (selection
+  ranks configs within a shape); what hurts is a decode shape's config
+  response applied to prefill shapes, the user's example.
+- The proposed affine baseline (global scale/shift, compute-vs-memory slope)
+  was dropped: any term built from shape-level features is constant within
+  a shape, changes no ranking, and scores exactly as zero-shot. The useful
+  low-capacity model acts on config-level features.
+- The user then proposed GBDT primary with a rule for N_cal <= 2. A plain
+  "no residual at N_cal <= 2" was not taken: the verdict is the smallest
+  N_cal reaching the share, and zero-shot is already scored at N_cal = 0, so
+  that rule could only delay the verdict; it hides the trap without fixing
+  it, at an arbitrary cutoff. Phase gating targets the mechanism instead and
+  needs no threshold: with calibration shapes in both phases (16 of the 40
+  Llama shapes are decode) it is the plain residual.
+
+**Rules, fixed now:**
+- Arms per transfer method (`gbdt_phys`, `gbdt_eff`): `transfer`,
+  `scratch` (GBDT, **decide**); `transfer_ridge`, `scratch_ridge` (reported).
+  `transfer_result(..., residual="gbdt")` is the verdict; `residual="ridge"`
+  gives the same numbers for the ridge pair, with `decides = False`.
+- **Ridge** (`RidgeResidual`): config-level common features
+  (`RIDGE_CONFIG_FEATURES`: tile m/n/k, G, waves, tail CTAs, tail
+  utilisation, wave efficiency, occupancy, registers, shared memory, threads
+  per CTA, bytes per CTA, scale bytes per row) and their products with
+  `log2_ai_over_ridge`, standardised on the calibration rows, missing values
+  at the calibration median, `RIDGE_ALPHA = 1.0`. A column constant on the
+  calibration rows (AI with one shape) contributes nothing. The capacity
+  limit is the linear form (~30 coefficients); alpha only stabilises the
+  collinear wave columns. Ridge scratch fits log time (or log efficiency for
+  `gbdt_eff`) with the same design.
+- **Phase gating** applies to both residual kinds, so the pair stays
+  comparable. Scratch arms are not gated (they have no zero-shot to fall
+  back on). At N_cal = 0 both transfer arms are the zero-shot model.
+- Reported: `residual_applied` per record, `share_residual` per table row.
+
+**Tests** (`tests/test_transfer.py`): the new arm sets; GBDT decides, ridge
+reported; on test shapes without the residual, both transfer arms give
+exactly the zero-shot regret (and both cases occur in the toy data);
+`share_residual` 0 at N_cal = 0 and in [0, 1]; the ridge learns a linear
+config effect from one shape (correlation > 0.99 on another) and gives a
+constant AI column zero weight.
+
+Full suite: 337 passed, 2 skipped (`results/logs/pytest_d47.log`).
+
+**Allowed as a protocol change:** no CUTLASS or CUDA data exists; RQ4 has
+no second card yet.
+
+**Status.** Built.
+
+---
+
 ## Steps taken
 
 ### 2026-11-23 (evening)
@@ -2661,25 +2728,15 @@ the new columns in `csv_fields`.
 - Layout as a pipeline contract (D45, user's critique): row and swz are
   separate contexts; swz decides the gate. Cooldown plateau stop (D46),
   measured on the card. D42 small-N_cal critique logged as an open question.
+- Transfer at small N_cal (D47): GBDT residual stays primary (user's call),
+  ridge pair reported; both residuals phase-gated instead of a N_cal <= 2
+  cutoff. Built and tested.
 
 ---
 
 ## Open questions
 
-- **D42, transfer at small N_cal (user's critique, 2026-12-02; arm not chosen
-  yet).** The residual GBDT (100 trees, 15 leaves) fit on 1-2 calibration
-  shapes learns the config response at those shapes (each is fully swept,
-  ~1000 rows) and applies it everywhere: a decode-only calibration can bias
-  prefill shapes and do worse than zero-shot. A global scale/shift, or any
-  slope on shape-level features (log roofline, AI over ridge), is constant
-  within a shape and changes no ranking, so it equals zero-shot exactly. The
-  useful low-capacity baseline acts on config-level features: a ridge with a
-  fixed alpha on tile sizes, waves, tail utilisation, occupancy, registers,
-  shared memory and bytes per CTA, plus their interactions with AI over
-  ridge, and a matching ridge scratch arm. Proposed: the ridge pair decides
-  RQ4/RQ5 and the GBDT pair is reported. Awaiting the user's choice before
-  building.
-- Otherwise none at the protocol level as of D46. Waiting on data: the overnight GEMM
+- None at the protocol level as of D47. Waiting on data: the overnight GEMM
   sweep (D41), then the quantizer sweep, the repro repeats (D43), the
   CUTLASS/CUDA backends (RQ5, D42).
 

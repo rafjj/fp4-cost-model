@@ -498,6 +498,57 @@ RQ4_BUDGETS = tuple(range(1, RQ4_K_MAX + 1))
 # --------------------------------------------------------------------------- #
 TRANSFER_METHODS = {"gbdt_phys": "time", "gbdt_eff": "eff"}
 
+# D47: the low-capacity residual reported next to the GBDT residual (which decides). Config-level
+# common features only (a shape-level term is constant within a shape and changes no ranking),
+# plus their products with log2_ai_over_ridge: how a config effect differs between memory- and
+# compute-bound shapes. Standardised on the calibration rows; alpha fixed before any data.
+RIDGE_CONFIG_FEATURES = ["log2_tile_m", "log2_tile_n", "log2_tile_k", "log2_G", "log2_waves", "log2_tail_ctas",
+                         "tail_util", "wave_eff", "occ_ctas_per_sm", "n_regs", "shared_bytes", "threads_per_cta",
+                         "log2_bytes_per_cta", "log2_scale_bytes_per_row"]
+RIDGE_ALPHA = 1.0
+# The two arms per transfer method; the first pair decides RQ4/RQ5 (D47: GBDT primary).
+RESIDUAL_ARMS = {"gbdt": ("transfer", "scratch"), "ridge": ("transfer_ridge", "scratch_ridge")}
+
+
+def ridge_design(df: pd.DataFrame) -> pd.DataFrame:
+    """The ridge's inputs (D47): config-level common features and their interactions with
+    log2_ai_over_ridge (absent for memory-only kernels)."""
+    f = common_features(df)
+    x = f[[c for c in RIDGE_CONFIG_FEATURES if c in f.columns]].astype(float)
+    if "log2_ai_over_ridge" in f.columns:
+        ai = f["log2_ai_over_ridge"].astype(float)
+        x = x.join(x.mul(ai, axis=0).add_suffix("_x_ai")).assign(log2_ai_over_ridge=ai)
+    return x
+
+
+class RidgeResidual:
+    """Standardised ridge on ridge_design(), alpha = RIDGE_ALPHA. Missing values take the
+    calibration median; a column constant on the calibration rows (e.g. AI with one shape)
+    contributes nothing."""
+
+    def fit(self, df, y):
+        x = ridge_design(df)
+        self.cols = list(x.columns)
+        self.med = x.median()
+        x = x.fillna(self.med)
+        self.mu, sd = x.mean(), x.std(ddof=0)
+        self.sd = sd.where(sd > 0, np.inf)              # constant column -> 0 after scaling
+        z = ((x - self.mu) / self.sd).to_numpy()
+        self.y0 = float(np.mean(y))
+        a = z.T @ z + RIDGE_ALPHA * np.eye(z.shape[1])
+        self.w = np.linalg.solve(a, z.T @ (np.asarray(y) - self.y0))
+        return self
+
+    def predict(self, df):
+        x = ridge_design(df).reindex(columns=self.cols).fillna(self.med)
+        return ((x - self.mu) / self.sd).to_numpy() @ self.w + self.y0
+
+
+def phase_of_m(m) -> np.ndarray:
+    """decode (M <= RQ5_DECODE_MAX_M) or prefill, per row (D47 phase gating; RQ5's definition)."""
+    from fp4cost.analysis import RQ5_DECODE_MAX_M
+    return np.where(np.asarray(m, dtype=float) <= RQ5_DECODE_MAX_M, "decode", "prefill")
+
 
 def _key(df):
     return df[_shape_cols(df)].astype(str).agg("x".join, axis=1)
@@ -517,6 +568,10 @@ def evaluate_transfer(source: pd.DataFrame, target: pd.DataFrame, n_cal=None, bu
           transfer = source model + a residual GBDT fit on the calibration rows
                      (N_cal = 0: the source model alone, zero-shot);
           scratch  = a GBDT of the same kind fit on the calibration rows only (N_cal >= 1);
+          transfer_ridge / scratch_ridge = the same with RidgeResidual (D47), reported only;
+          phase gating (D47): a residual is added only on test shapes in a phase (decode M <= 64 /
+                     prefill) some calibration shape is in; the others keep the zero-shot
+                     prediction. share_residual in the table says how many got it.
           static   = the calibration shapes' static default (N_cal >= 1);
           random   = the first k of one random order per test shape (independent of N_cal);
       * every test shape is scored at each selection budget k (nested picks, as evaluate()).
@@ -556,6 +611,7 @@ def evaluate_transfer(source: pd.DataFrame, target: pd.DataFrame, n_cal=None, bu
         s_fit = src if source_includes_test else src[~skey.isin(test_shapes)]
         base = {m: GBDT(True, seed, target=t, features="common").fit(s_fit) for m, t in TRANSFER_METHODS.items()}
         base_test = {m: pd.Series(b.predict(test), index=test.index) for m, b in base.items()}
+        test_phase = phase_of_m(test["shape_M"])
         groups = list(test.groupby(test.index.map(tkey)))
         perms = {sid: rng.permutation(len(g)) for sid, g in groups}
         for n in n_cal:
@@ -563,17 +619,31 @@ def evaluate_transfer(source: pd.DataFrame, target: pd.DataFrame, n_cal=None, bu
                 cal_shapes = rng.choice(train_shapes, size=n, replace=False) if n else []
                 cal = tgt[tkey.isin(set(cal_shapes))]
                 preds = {}
+                # D47 phase gating: the residual is added only on test shapes in a phase (decode /
+                # prefill) the calibration shapes cover; elsewhere the zero-shot prediction stands.
+                gate = (np.isin(test_phase, np.unique(phase_of_m(cal["shape_M"]))) if n
+                        else np.zeros(len(test), bool))
                 for m, t in TRANSFER_METHODS.items():
                     p = base_test[m]
+                    preds[(m, "transfer")] = p
                     if n:
-                        resid = np.log(cal["median_us"].to_numpy()) - base[m].predict(cal)
+                        log_t = np.log(cal["median_us"].to_numpy())
+                        resid = log_t - base[m].predict(cal)
                         r = HistGradientBoostingRegressor(max_iter=calib_iter, learning_rate=0.05, max_leaf_nodes=15,
                                                           random_state=seed, categorical_features="from_dtype")
                         r.fit(common_features(cal), resid)
-                        p = p + r.predict(common_features(test))
+                        preds[(m, "transfer")] = p + np.where(gate, r.predict(common_features(test)), 0.0)
+                        rr = RidgeResidual().fit(cal, resid)
+                        preds[(m, "transfer_ridge")] = p + np.where(gate, rr.predict(test), 0.0)
                         sc = GBDT(True, seed, target=t, features="common", max_iter=calib_iter).fit(cal)
                         preds[(m, "scratch")] = pd.Series(sc.predict(test), index=test.index)
-                    preds[(m, "transfer")] = p
+                        off_c = log_roofline_us(cal).to_numpy() if t == "eff" else 0.0
+                        off_t = log_roofline_us(test).to_numpy() if t == "eff" else 0.0
+                        rs = RidgeResidual().fit(cal, log_t - off_c)
+                        preds[(m, "scratch_ridge")] = pd.Series(rs.predict(test) + off_t, index=test.index)
+                    else:  # N_cal = 0: zero-shot, the same for both residual kinds
+                        preds[(m, "transfer_ridge")] = p
+                gated = pd.Series(gate, index=test.index)
                 order = static_order(cal) if n else []
                 for sid, g in groups:
                     t_sel, t_score = g[sel_col].to_numpy(), g[score_col].to_numpy()
@@ -589,9 +659,11 @@ def evaluate_transfer(source: pd.DataFrame, target: pd.DataFrame, n_cal=None, bu
                         if n:
                             recs.append({**base_rec, "method": "static", "arm": "baseline",
                                          "regret": picked_regret(t_sel, t_score, st_idx)})
+                        applied = bool(gated.loc[g.index[0]])
                         for (m, arm), rk in ranked.items():
                             recs.append({**base_rec, "method": m, "arm": arm,
-                                         "regret": picked_regret(t_sel, t_score, rk[:k])})
+                                         "regret": picked_regret(t_sel, t_score, rk[:k]),
+                                         "residual_applied": applied if arm.startswith("transfer") else np.nan})
         if verbose:
             print(f"fold {fi + 1}/{folds} done")
     r = pd.DataFrame(recs)
@@ -604,6 +676,9 @@ def evaluate_transfer(source: pd.DataFrame, target: pd.DataFrame, n_cal=None, bu
         regret_median="median", regret_p90=lambda v: v.quantile(0.9),
         n_shapes=lambda v: int(v.size)).reset_index()
     out = out.merge(reg, on=keys)
+    # D47: share of scored test shapes that got the residual (phase gating); NaN for other arms
+    res = r[r["scored"]].groupby(keys)["residual_applied"].mean().rename("share_residual").reset_index()
+    out = out.merge(res, on=keys, how="left")
     out["within"], out["scored_on"], out["noise_guarded"] = within, scored_on, guarded
     out["n_cal_max"] = max_train
     return out, r
@@ -633,20 +708,25 @@ def calibration_to_within(ev: pd.DataFrame, share: float = RQ4_SHARE, k_max: int
     return out
 
 
-def transfer_result(ev: pd.DataFrame, method: str, share: float = RQ4_SHARE, k_max: int = RQ2_K) -> dict:
+def transfer_result(ev: pd.DataFrame, method: str, share: float = RQ4_SHARE, k_max: int = RQ2_K,
+                    residual: str = "gbdt") -> dict:
     """transfer_verdict for one method from evaluate_transfer() output. A transfer that reaches the
     criterion but does not beat both random-at-k and the static default (at its N_cal; static has
-    no N_cal = 0 point) counts as not reached."""
+    no N_cal = 0 point) counts as not reached. residual="gbdt" (the transfer/scratch arms) is the
+    RQ4/RQ5 verdict (D47); residual="ridge" gives the same result for the ridge pair, reported
+    alongside to tell overfitting at small N_cal from a lack of transfer."""
     from fp4cost.analysis import transfer_verdict
+    arm_t, arm_s = RESIDUAL_ARMS[residual]
     c = calibration_to_within(ev, share, k_max).set_index(["method", "arm"])
-    t, sc = c.loc[(method, "transfer")], c.loc[(method, "scratch")]
+    t, sc = c.loc[(method, arm_t)], c.loc[(method, arm_s)]
     n_t = t["n_cal"]
     beats = (not math.isinf(n_t) and t["share_at_n"] > t["random_share"]
              and (math.isnan(t["static_share_at_n"]) or t["share_at_n"] > t["static_share_at_n"]))
     if not math.isinf(n_t) and not beats:
         n_t = math.inf
     verdict = transfer_verdict(n_t, sc["n_cal"], int(c["n_cal_max"].iloc[0]))
-    return {"method": method, "n_cal_transfer": t["n_cal"], "n_cal_scratch": sc["n_cal"],
+    return {"method": method, "residual": residual, "decides": residual == "gbdt",
+            "n_cal_transfer": t["n_cal"], "n_cal_scratch": sc["n_cal"],
             "beats_baselines": bool(beats), "verdict": verdict, "n_cal_max": int(c["n_cal_max"].iloc[0])}
 
 

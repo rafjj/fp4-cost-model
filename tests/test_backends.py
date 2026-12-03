@@ -544,6 +544,43 @@ def test_sweep_resumes_past_two_crashing_configs(tmp_path, monkeypatch, backend)
 
 
 @gpu
+def test_retime_lost_times_only_the_lost_config_once(tmp_path, monkeypatch, backend):
+    """D48: --retime-lost times a config that killed the CUDA context, alone, at attempt 3, once;
+    the analysis then has one ok row per config on the shape."""
+    from fp4cost.harness import sweep as S
+    from fp4cost.harness.device import device_info
+    from fp4cost.analysis import LOST_RETIME_ATTEMPT, apply_clock_rule
+    fam = _family(backend)
+    cfgs = _small_configs(backend, fam, MX, 3)
+    shape = SHAPES[fam]
+    opts = S.SweepOptions(reps=4, warmup=1, warmup_min_s=0)
+    out = str(tmp_path / "t.csv")
+    alive = {"v": False}
+    monkeypatch.setattr(S, "_cuda_alive", lambda: alive["v"])
+    b = _raising_backend(backend, cfgs[1:2], [RuntimeError("CUDA error: the launch timed out and was terminated")])
+    with pytest.raises(S.CudaContextLost):
+        S.sweep(fam, MX, [shape], cfgs, device_info(), out, opts, backend=b)
+    alive["v"] = True
+    # nothing to re-time while the shape is not done
+    S.sweep(fam, MX, [shape], cfgs, device_info(), out, S.SweepOptions(reps=4, warmup=1, warmup_min_s=0,
+                                                                       retime_lost=True), backend=backend)
+    assert len(pd.read_csv(out)) == 1
+    S.sweep(fam, MX, [shape], cfgs, device_info(), out, opts, backend=backend)    # the shape finishes
+    assert len(pd.read_csv(out)) == 3
+    lost = S.SweepOptions(reps=4, warmup=1, warmup_min_s=0, retime_lost=True)
+    S.sweep(fam, MX, [shape], cfgs, device_info(), out, lost, backend=backend)
+    df = pd.read_csv(out)
+    new = df[df["attempt"] == LOST_RETIME_ATTEMPT]
+    assert list(new["config"]) == [cfgs[1].key()] and (new["status"] == "ok").all() and new["n"].iloc[0] == 4
+    used = apply_clock_rule(df).set_index("config")
+    assert sorted(used.index) == sorted(c.key() for c in cfgs) and (used["status"] == "ok").all()
+    # once only, and a normal sweep call still finds the shape done
+    S.sweep(fam, MX, [shape], cfgs, device_info(), out, lost, backend=backend)
+    S.sweep(fam, MX, [shape], cfgs, device_info(), out, opts, backend=backend)
+    assert len(pd.read_csv(out)) == 4
+
+
+@gpu
 def test_sweep_continues_after_a_recoverable_runtime_error(tmp_path, monkeypatch, backend):
     from fp4cost.harness import sweep as S
     from fp4cost.harness.device import device_info

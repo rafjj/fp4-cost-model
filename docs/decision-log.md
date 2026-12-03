@@ -75,6 +75,7 @@ exists, and every change is recorded here.
 | D45 | 2026-12-02 | Scale layout is a pipeline contract: row and swz are separate contexts (gate group, oracle, static, random-at-k, RQ1-RQ5); swz_atom stays a load-method knob inside swz; the swz pipeline decides the gate, row is reported; sweep unchanged | built |
 | D46 | 2026-12-02 | Cooldown guard stops at the warm-idle plateau (< 1 C drop in 10 s) as well as at T_base + 5 C; records why it stopped and the fan speed | built |
 | D47 | 2026-12-02 | Transfer at small N_cal: GBDT residual stays primary (decides RQ4/RQ5), ridge residual + ridge scratch reported; residuals phase-gated (applied only to test shapes in a phase the calibration covers) | built |
+| D48 | 2026-12-03 | Lost-config re-time: a config that killed the CUDA context on a finished shape is timed again on another night, alone, as attempt 3; the analysis uses it in place of the lost row only (never replaces the shape's attempt) and only if its block passes the clock rule | built |
 
 ---
 
@@ -2585,6 +2586,62 @@ no second card yet.
 
 **Status.** Built.
 
+### D48. Re-timing a config lost to a CUDA context crash
+
+**In short.** The overnight GEMM sweep (2026-12-02/03) lost one point:
+nvfp4-rn `m16_n128_k128_g1_w4_s4_swz` (EVICT none) on `llama8b_down`
+8192x4096x14336. At 10:43 the GPU stopped responding during its correctness
+check (kernel log: RC watchdog, Xid 8, 7 s), the harness recorded a
+context-lost row and the shape finished without it (2115/2115, D28).
+**User's call: re-time it on another night.** The repro panel (D43)
+measures night-to-night drift anyway, so one point from another night is
+within what the analysis already accounts for.
+
+**How we got here:**
+- Not a kernel bug: run alone the next day on all 10 correctness inputs it
+  passed and ran in ~10.1 ms (neighbours on the shape 10-17 ms, mxfp4 9.4
+  ms); it ran fine under nvfp4 on every other shape, the largest at 114 ms.
+  The only Xid in the kernel log since 2026-11-20.
+- At ~3.6x the shape's best config (2.8 ms) it cannot change the winner or
+  the top-k.
+- Anchor configs (timing ~20 already-timed configs of the shape alongside
+  it, to measure the night-to-night offset) were proposed and dropped after
+  the user's critique: within the 38-minute overnight block, conditions
+  already differ between configs, and the shuffled sample order (each
+  config's 30 reps spread over the block) is what keeps drift from
+  attaching to configs; the offset is the repro panel's job.
+
+**Rules, fixed now:**
+- `run_spread.py --retime-lost` (`SweepOptions.retime_lost`): for each shape
+  that is done, the configs with a context-lost row and no re-time row yet
+  are timed in one block of just those configs, through the normal path
+  (10-input check, cooldown, warm-up, clean flush, CUPTI, 30 reps), as
+  `attempt = LOST_RETIME_ATTEMPT` (3). Once per config: a re-time that
+  crashes again is recorded and not retried. Runs in one process.
+- Analysis (`clock_filter`): attempt-3 rows are a supplement. They never
+  decide which attempt a shape keeps (a one-config block as the "latest
+  attempt" would drop the other 2115 rows). A supplement row replaces only a
+  context-lost row of the same run, shape and config in the kept attempt; it
+  never replaces a timed config. Its block must pass the clock rule (same
+  thresholds) against the reference of the run's kept blocks, else it is
+  ignored and the lost row stays. `clock_table` does not count it as a
+  shape re-time.
+- Reported: the point is a one-config block from a different night
+  (attempt 3 in the data).
+
+**Tests:** `test_lost_retime_replaces_only_the_lost_row`,
+`test_lost_retime_never_replaces_a_timed_config_and_obeys_the_clock_rule`
+(analysis), `test_retime_lost_times_only_the_lost_config_once` (GPU,
+simulated crash). On the real CSV, before the re-time, `clock_filter`
+output is identical before and after the change (same rows, same hash).
+Full suite: 340 passed, 2 skipped (`results/logs/pytest_d48.log`).
+
+**Allowed as a protocol change:** no gate threshold or clock-rule threshold
+changes; the analysis of data without attempt-3 rows is unchanged
+(verified on the overnight CSV).
+
+**Status.** Built; the re-time runs the night of 2026-12-03.
+
 ---
 
 ## Steps taken
@@ -2732,11 +2789,20 @@ no second card yet.
   ridge pair reported; both residuals phase-gated instead of a N_cal <= 2
   cutoff. Built and tested.
 
+### 2026-12-03
+
+- Overnight GEMM run done at 14:18 (15.1 h of the 21 h budget): mxfp4-rn
+  52 shapes x 2080 configs in 7.0 h, nvfp4-rn 52 x 2116 in 8.1 h; no clock
+  rule rejections, lowest SM clock 2700 MHz. One nvfp4 config lost to a
+  GPU hang (Xid 8); re-run alone it is correct and normal speed (D48).
+- Lost-config re-time (D48): user's call to re-time it on another night;
+  anchor configs dropped after the user's critique. Built and tested.
+
 ---
 
 ## Open questions
 
-- None at the protocol level as of D47. Waiting on data: the overnight GEMM
-  sweep (D41), then the quantizer sweep, the repro repeats (D43), the
+- None at the protocol level as of D48. The Triton GEMM sweep is in
+  (2026-12-03; one config to re-time, D48). Waiting on data: the quantizer sweep, the repro repeats (D43), the
   CUTLASS/CUDA backends (RQ5, D42).
 

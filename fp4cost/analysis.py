@@ -178,6 +178,15 @@ def _with_shape_set(df: pd.DataFrame) -> pd.DataFrame:
 CLOCK_RUN_KEYS = ["backend", "family", "recipe", "gpu"]
 _SHAPE_KEY = SHAPE_COLS
 
+# detail prefix of the row the sweep writes for a config that killed the CUDA context (D28)
+CONTEXT_LOST = "CUDA context lost"
+# Lost-config re-time (D48): after a shape is done, configs whose launch killed the CUDA context
+# can be timed again, on their own, in a block marked with this attempt. Such a block is a
+# supplement, not a new attempt of the shape: it never decides which attempt the shape keeps,
+# and its rows only replace that attempt's context-lost rows of the same config, and only if the
+# block passes the clock rule against its run's reference.
+LOST_RETIME_ATTEMPT = 3
+
 
 def clock_reference(block_clock_med: pd.Series, locked_mhz: pd.Series) -> float:
     """The reference SM clock for one run: the locked clock if set, else the median block clock."""
@@ -215,6 +224,8 @@ def clock_filter(df: pd.DataFrame) -> pd.DataFrame:
     keys = [k for k in CLOCK_RUN_KEYS if k in df.columns]
     shape = [c for c in _SHAPE_KEY if c in df.columns and df[c].notna().any()]
     df["attempt"] = df["attempt"].fillna(1)
+    supp = df[df["attempt"] == LOST_RETIME_ATTEMPT]      # lost-config re-times (D48), merged below
+    df = df[df["attempt"] != LOST_RETIME_ATTEMPT]
     # rows without clock data (a config that killed the CUDA context, D28) never decide a
     # shape's latest attempt or stand in for its clock block
     grp = df.assign(_timed_attempt=df["attempt"].where(df["block_throttle"].notna())).groupby(keys + shape, dropna=False)
@@ -222,10 +233,12 @@ def clock_filter(df: pd.DataFrame) -> pd.DataFrame:
     df = df[df["attempt"] == last].copy()
     df["clock_valid"], df["clock_note"] = True, ""
     locked = df["clock_locked_mhz"] if "clock_locked_mhz" in df.columns else None
-    for _, g in df.groupby(keys, dropna=False):
+    refs = {}
+    for gk, g in df.groupby(keys, dropna=False):
         # one row per shape, preferring a timed one
         blocks = g.sort_values("block_throttle", na_position="last", kind="stable").drop_duplicates(shape)
         ref = clock_reference(blocks["block_clock_med"], None if locked is None else blocks["clock_locked_mhz"])
+        refs[gk if isinstance(gk, tuple) else (gk,)] = ref
         for idx, b in blocks.iterrows():
             if pd.isna(b["block_throttle"]):
                 continue
@@ -234,7 +247,46 @@ def clock_filter(df: pd.DataFrame) -> pd.DataFrame:
             if bad:
                 same = (g[shape] == b[shape]).all(axis=1)
                 df.loc[same[same].index, ["clock_valid", "clock_note"]] = [False, note]
+    if len(supp):
+        df = _merge_lost_retimes(df, supp, keys, shape, refs)
     return df
+
+
+def _merge_lost_retimes(df: pd.DataFrame, supp: pd.DataFrame, keys: list, shape: list, refs: dict) -> pd.DataFrame:
+    """Put lost-config re-time rows (D48) in place of the context-lost rows they re-time.
+
+    A supplement row replaces a row of the kept attempt with the same run, shape and config, and
+    only one whose detail starts with CONTEXT_LOST: a config the kept attempt timed is never
+    replaced, and a re-time of a config with no lost row is ignored. A supplement block that fails
+    the clock rule (against the reference of its run's kept attempts) is ignored, and the lost
+    row stays. The merged rows take the kept shape's clock_valid / clock_note."""
+    supp = supp.copy()
+    supp["clock_valid"], supp["clock_note"] = True, ""
+    row_key = keys + shape + ["config"]
+    lost = df[df["detail"].fillna("").astype(str).str.startswith(CONTEXT_LOST)]
+    lost_idx = {tuple(r): i for i, r in zip(lost.index, lost[row_key].itertuples(index=False, name=None))}
+    take, drop = [], []
+    for gk, b in supp.groupby(keys + shape, dropna=False):
+        gk = gk if isinstance(gk, tuple) else (gk,)
+        timed = b[b["block_throttle"].notna()]
+        if len(timed):
+            r = timed.iloc[0]
+            mx = r["sm_clock_max_mhz"] if "sm_clock_max_mhz" in r and pd.notna(r["sm_clock_max_mhz"]) else -1
+            bad, _ = block_invalid(r["block_throttle"], r["block_clock_min"], refs.get(gk[:len(keys)], math.nan), mx)
+            if bad:
+                continue
+        for i, r in b.iterrows():
+            j = lost_idx.get(tuple(r[row_key]))
+            if j is None or j in drop:
+                continue
+            drop.append(j)
+            take.append(i)
+            supp.loc[i, ["clock_valid", "clock_note"]] = [df.at[j, "clock_valid"], df.at[j, "clock_note"]]
+    if not take:
+        return df
+    out = pd.concat([df.drop(index=drop), supp.loc[take]])
+    out["clock_valid"] = out["clock_valid"].astype(bool)
+    return out
 
 
 def apply_clock_rule(df: pd.DataFrame, enabled: bool = True) -> pd.DataFrame:

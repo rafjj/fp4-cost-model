@@ -531,6 +531,58 @@ def test_clock_rule_ignores_crash_rows():
     assert set(clock_filter(late).loc[lambda d: d["shape_M"] == 128, "config"]) == {"a", "b"}
 
 
+def _lost_retime_frame():
+    base = {"backend": "triton", "family": "gemm", "recipe": "nvfp4-rn", "gpu": "g", "shape_N": 1024,
+            "shape_K": 4096, "sm_clock_max_mhz": 3000, "status": "ok", "detail": "", "attempt": 1,
+            "block_throttle": 0, "block_clock_min": 2700, "block_clock_med": 2750, "median_us": 10.0}
+    rows = [{**base, "shape_M": 128, "config": c} for c in ("a", "b", "c")]
+    rows[2].update(status="runtime_error", detail="CUDA context lost: timeout", block_throttle=np.nan,
+                   block_clock_min=np.nan, block_clock_med=np.nan, median_us=np.nan)
+    rows += [{**base, "shape_M": 256, "config": c} for c in ("a", "b", "c")]
+    return base, pd.DataFrame(rows)
+
+
+def test_lost_retime_replaces_only_the_lost_row():
+    """D48: a one-config block at attempt 3 is a supplement. It replaces its config's lost row and
+    must not make the shape's attempt-1 rows disappear (a re-time of a whole shape would)."""
+    from fp4cost.analysis import LOST_RETIME_ATTEMPT, apply_clock_rule, clock_table
+    base, df = _lost_retime_frame()
+    supp = {**base, "shape_M": 128, "config": "c", "attempt": LOST_RETIME_ATTEMPT, "median_us": 11.0,
+            "block_clock_min": 2690, "block_clock_med": 2740}
+    f = apply_clock_rule(pd.concat([df, pd.DataFrame([supp])], ignore_index=True))
+    s128 = f[f["shape_M"] == 128].set_index("config")
+    assert sorted(s128.index) == ["a", "b", "c"]                      # one row per config, none lost
+    assert s128.loc["c", "status"] == "ok" and s128.loc["c", "median_us"] == 11.0
+    assert s128.loc["c", "attempt"] == LOST_RETIME_ATTEMPT and (s128.loc[["a", "b"], "attempt"] == 1).all()
+    assert len(f) == 6
+    t = clock_table(pd.concat([df, pd.DataFrame([supp])], ignore_index=True))
+    assert (t["n_shapes"].iloc[0], t["n_invalid"].iloc[0], t["n_retimed"].iloc[0]) == (2, 0, 0)  # no shape re-time
+    assert f["clock_valid"].dtype == bool
+
+
+def test_lost_retime_never_replaces_a_timed_config_and_obeys_the_clock_rule():
+    from fp4cost.analysis import LOST_RETIME_ATTEMPT, apply_clock_rule
+    base, df = _lost_retime_frame()
+    # a config the kept attempt timed: the supplement is ignored
+    timed = {**base, "shape_M": 128, "config": "a", "attempt": LOST_RETIME_ATTEMPT, "median_us": 99.0}
+    f = apply_clock_rule(pd.concat([df, pd.DataFrame([timed])], ignore_index=True)).set_index(["shape_M", "config"])
+    assert f.loc[(128, "a"), "median_us"] == 10.0 and len(f) == 6
+    # a throttled supplement block is ignored and the lost row stays
+    hot = {**base, "shape_M": 128, "config": "c", "attempt": LOST_RETIME_ATTEMPT, "block_throttle": 0x40}
+    f = apply_clock_rule(pd.concat([df, pd.DataFrame([hot])], ignore_index=True)).set_index(["shape_M", "config"])
+    assert f.loc[(128, "c"), "status"] == "runtime_error" and len(f) == 6
+    # so is one far below the run's clock reference (2750 MHz)
+    slow = {**hot, "block_throttle": 0, "block_clock_min": 2400}
+    f = apply_clock_rule(pd.concat([df, pd.DataFrame([slow])], ignore_index=True)).set_index(["shape_M", "config"])
+    assert f.loc[(128, "c"), "status"] == "runtime_error"
+    # a lost re-time that crashed again replaces the old crash row with the new one: still one row
+    again = {**base, "shape_M": 128, "config": "c", "attempt": LOST_RETIME_ATTEMPT, "status": "runtime_error",
+             "detail": "CUDA context lost: again", "block_throttle": np.nan, "block_clock_min": np.nan,
+             "block_clock_med": np.nan}
+    f = apply_clock_rule(pd.concat([df, pd.DataFrame([again])], ignore_index=True))
+    assert len(f) == 6 and (f["config"] + f["shape_M"].astype(str)).is_unique
+
+
 def test_scale_bytes_per_row_feature():
     from fp4cost.models import physics_features, scale_bytes_per_row
     df = pd.DataFrame({"recipe": ["mxfp4-rn-ocp", "nvfp4-rn", "mxfp4-rn-h32-ocp", "nvfp4-sr"],

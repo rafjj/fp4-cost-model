@@ -62,6 +62,9 @@ def main():
                     help="the clock set with nvidia-smi -lgc, if any: the clock rule's reference")
     ap.add_argument("--in-process", action="store_true",
                     help="time every shape in this process instead of one child process per shape (D44)")
+    ap.add_argument("--retime-lost", action="store_true",
+                    help="D48: time again, on their own, the configs that killed the CUDA context on shapes "
+                         "that are otherwise done (once each; runs in this process)")
     ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)       # one shape, then exit
     ap.add_argument("--thermal-file", default=None, help=argparse.SUPPRESS)       # T_base across children
     ap.add_argument("--skip-shape", action="append", default=[], help=argparse.SUPPRESS)  # MxNxK, repeatable
@@ -88,7 +91,8 @@ def main():
     opts = SweepOptions(reps=args.reps, l2=args.l2, max_configs=args.max_configs, timer=args.timer,
                         clock_locked_mhz=args.locked_clock, flush=args.flush, cooldown=not args.no_cooldown,
                         max_shapes=1 if args.child else None, thermal_file=args.thermal_file,
-                        skip_shapes=tuple(tuple(int(v) for v in k.split("x")) for k in args.skip_shape))
+                        skip_shapes=tuple(tuple(int(v) for v in k.split("x")) for k in args.skip_shape),
+                        retime_lost=args.retime_lost)
     shapes = gemm_shapes(dev.sm_count) if args.family == "gemm" else quant_shapes(dev.sm_count)
     if args.quick:
         shapes = quick_shapes(shapes)
@@ -99,7 +103,7 @@ def main():
 
     for r in recipes:
         configs = backend.config_space(args.family, r)
-        if args.in_process or args.child:
+        if args.in_process or args.child or args.retime_lost:
             if not args.child:
                 print(f"\n== {backend.name} / {args.family} / {r.tag()}: {len(shapes)} shapes x {len(configs)} "
                       f"configs -> {out}")

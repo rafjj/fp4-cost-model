@@ -30,7 +30,7 @@ import pandas as pd
 import torch
 
 from .. import features
-from ..analysis import CLOCK_FLOOR, clock_filter
+from ..analysis import CLOCK_FLOOR, CONTEXT_LOST, LOST_RETIME_ATTEMPT, clock_filter
 from ..backends import Backend
 from ..inputs import input_kind, input_seed, make_input
 from ..kernels.gemm import gemm_bytes_moved, gemm_flops
@@ -58,8 +58,6 @@ class CudaContextLost(RuntimeError):
     run in this process. The crashing config's row is in the CSV; restart to resume (decision D28)."""
 
 
-# detail prefix of the row written for a config that killed the CUDA context
-CONTEXT_LOST = "CUDA context lost"
 
 
 def _cuda_alive() -> bool:
@@ -115,6 +113,10 @@ class SweepOptions:
     # shape keys (M, N, K) or (M, K) left out of this call: shapes a process could not set up
     # (e.g. the input does not fit in GPU memory), so the next process moves on (D44)
     skip_shapes: tuple = ()
+    # lost-config re-time (D48): instead of sweeping, time again, on their own, the configs that
+    # killed the CUDA context on shapes that are otherwise done, once each, as attempt
+    # LOST_RETIME_ATTEMPT. The analysis puts these rows in place of the lost rows (clock_filter).
+    retime_lost: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -300,6 +302,10 @@ def sweep(
         thermal["base"] = carried
     if opts.max_configs and len(configs) > opts.max_configs:
         configs = rng.sample(configs, opts.max_configs)
+    if opts.retime_lost:
+        _retime_lost(family, recipe, shapes, configs, dev, opts, backend, telemetry, flusher, out_csv, fields,
+                     thermal)
+        return
 
     # Shape order: one fixed random permutation of the whole shape list, and the shapes not done
     # yet in that order. A run split over processes (D44) or resumed after a crash therefore
@@ -728,6 +734,43 @@ def remaining_shapes(out_csv, backend, family, recipe_tag, shapes, skip=()) -> i
 
 def _shape_key(shape: dict) -> tuple:
     return tuple(int(shape[k]) for k in ("M", "N", "K") if k in shape)
+
+
+def _retime_lost(family, recipe, shapes, configs, dev, opts, backend, telemetry, flusher, out_csv, fields, thermal):
+    """D48: time each lost config of a done shape once more, in a block of only the lost configs
+    of that shape, through the normal path (checks, cooldown, warm-up, flush, CUPTI)."""
+    todo = _lost_to_retime(out_csv, fields, backend.name, family, recipe.tag())
+    by_cfg = {c.key(): c for c in configs}
+    jobs = [(s, [by_cfg[c] for c in sorted(todo[_shape_key(s)]) if c in by_cfg])
+            for s in shape_order(shapes, opts.seed) if _shape_key(s) in todo]   # the run's shape order
+    jobs = [(s, cs) for s, cs in jobs if cs]
+    print(f"lost-config re-time (D48): {sum(len(c) for _, c in jobs)} config(s) on {len(jobs)} shape(s)")
+    ctx = dict(family=family, recipe=recipe, dev=dev, opts=opts, backend=backend, telemetry=telemetry,
+               flusher=flusher, out_csv=out_csv, fields=fields, thermal=thermal)
+    for si, (shape, cs) in enumerate(jobs):
+        print(f"  {_shape_key(shape)}: {[c.key() for c in cs]}")
+        _measure_shape(shape, attempt=LOST_RETIME_ATTEMPT, label=f"lost {si + 1}/{len(jobs)}", configs=cs, **ctx)
+        _write_thermal(opts.thermal_file, thermal)
+
+
+def _lost_to_retime(out_csv: str, fields: list[str], backend: str, family: str, recipe_tag: str) -> dict:
+    """{shape key: configs} to re-time under D48: configs with a context-lost row on a shape that
+    is done (it has rows that are not crash rows) and no lost-config re-time row yet."""
+    done, _ = _done_shapes(out_csv, fields, backend, family, recipe_tag)
+    if not done:
+        return {}
+    lost, tried = {}, set()
+    with open(out_csv) as f:
+        for r in csv.DictReader(f):
+            if r["backend"] != backend or r["family"] != family or r["recipe"] != recipe_tag:
+                continue
+            key = tuple(int(r[f"shape_{k}"]) for k in ("M", "N", "K") if f"shape_{k}" in r)
+            if r.get("attempt") and int(float(r["attempt"])) == LOST_RETIME_ATTEMPT:
+                tried.add((key, r["config"]))
+            elif r["detail"].startswith(CONTEXT_LOST):
+                lost.setdefault(key, set()).add(r["config"])
+    return {k: {c for c in cs if (k, c) not in tried} for k, cs in lost.items()
+            if k in done and any((k, c) not in tried for c in cs)}
 
 
 def _done_shapes(out_csv: str, fields: list[str], backend: str, family: str, recipe_tag: str) -> tuple[set, dict]:

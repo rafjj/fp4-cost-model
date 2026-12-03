@@ -14,11 +14,16 @@ with their knobs exposed, a measurement harness, the week-5 spread test with
 the gating rule, and a first cut of the RQ2 model comparison. It is meant to be
 read, run and then rewritten as you go.
 
-> **Status (2026-12-02): week 5 sweep about to restart on the 5060 Ti.**
-> The first overnight GEMM run (2026-12-01) was OOM-killed on its third shape
-> (D44). The fixes are built (D44-D46), last night's partial CSV is in
-> `results/archive/`, and the run restarts tonight from an empty CSV. No
-> timing data counts yet. Earlier status (2026-11-24):
+> **Status (2026-12-03): week 5 Triton GEMM sweep done on the 5060 Ti.**
+> The overnight run (2026-12-02 23:13 to 2026-12-03 14:18, 15.1 h of the 21 h
+> budget) timed both recipes on all 52 shapes: mxfp4-rn 108,160 configs in
+> 7.0 h, nvfp4-rn 110,031 in 8.1 h. One nvfp4 config
+> (`m16_n128_k128_g1_w4_s4_swz` on `llama8b_down` M=8192) hit the display
+> watchdog's launch timeout; it is recorded as `runtime_error` and the shape
+> finished without it. Lowest SM clock 2700 MHz, no throttle flags.
+> Earlier status (2026-12-02): the first overnight run (2026-12-01) was
+> OOM-killed and its partial CSV is in `results/archive/` (D44).
+> Earlier status (2026-11-24):
 > **week 1 in progress on the 5060 Ti.** All quantizer
 > recipes match the reference bit-for-bit on the GPU, both GEMM formats (MXFP4
 > and NVFP4) pass and compile to the native block-scaled FP4 MMA
@@ -405,7 +410,7 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - [x] Layout as a pipeline contract: gate, oracle, static default, RQ1-RQ5 per pipeline, `swz` decides the gate (D45)
 - [x] Overnight OOM fixes: raw Kineto attribution, one process per shape, fixed shape order, scoped launch (D44)
 - [x] Cooldown guard stops at the warm-idle plateau, new CSV columns (D46)
-- [ ] Overnight GEMM run: restarts 2026-12-02 from an empty CSV (the 2026-12-01 partial CSV is in `results/archive/`)
+- [x] Overnight GEMM run: both recipes, 52 shapes each, 15.1 h (2026-12-02/03); one nvfp4 config lost to a launch timeout
 - [x] Transfer at small N_cal: GBDT primary, ridge reported, phase-gated residuals (D47)
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
 - [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers

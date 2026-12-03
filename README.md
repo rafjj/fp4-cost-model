@@ -14,23 +14,18 @@ with their knobs exposed, a measurement harness, the week-5 spread test with
 the gating rule, and a first cut of the RQ2 model comparison. It is meant to be
 read, run and then rewritten as you go.
 
-> **Status (2026-12-03): week 5 Triton GEMM sweep done on the 5060 Ti.**
-> The overnight run (2026-12-02 23:13 to 2026-12-03 14:18, 15.1 h of the 21 h
-> budget) timed both recipes on all 52 shapes: mxfp4-rn 108,160 configs in
-> 7.0 h, nvfp4-rn 110,031 in 8.1 h. One nvfp4 config
-> (`m16_n128_k128_g1_w4_s4_swz` on `llama8b_down` M=8192) hit the display
-> watchdog's launch timeout; it is recorded as `runtime_error` and the shape
-> finished without it. Lowest SM clock 2700 MHz, no throttle flags.
-> Earlier status (2026-12-02): the first overnight run (2026-12-01) was
-> OOM-killed and its partial CSV is in `results/archive/` (D44).
-> Earlier status (2026-11-24):
-> **week 1 in progress on the 5060 Ti.** All quantizer
-> recipes match the reference bit-for-bit on the GPU, both GEMM formats (MXFP4
-> and NVFP4) pass and compile to the native block-scaled FP4 MMA
-> (`OMMA.SF...4X` in SASS), and the full test suite passes on the GPU. The
-> week-5 protocol (gate, noise guard, clock rule, RQ2-RQ4 criteria) is
-> committed. Not yet done: clock locking, the quick sweep and noise table,
-> Nsight profiling, building QuTLASS/CUTLASS, so **no timing data exists yet**.
+> **Status (2026-12-03): Triton GEMM swept on the 5060 Ti; the GEMM family
+> fails the gate.** The overnight run (2026-12-02 23:13 to 2026-12-03 14:18,
+> 15.1 h of the 21 h budget) timed both recipes on all 52 shapes: mxfp4-rn
+> 108,160 configs, nvfp4-rn 110,031, no shape rejected by the clock rule.
+> Gate (swz pipeline, 40 Llama shapes): best static config vs per-shape oracle
+> median 1.109x / p90 1.162x (MXFP4) and 1.022x / 1.167x (NVFP4), against
+> median >= 1.15 or p90 >= 1.5, so **GEMM: FAIL**, reported as a negative
+> result. The overall verdict waits on the quantizer families (`quant`,
+> `had_quant`), which are not swept yet. One nvfp4 config was lost to a
+> one-off GPU hang (Xid 8); it is re-timed with `--retime-lost` (D48).
+> Earlier: the first overnight run (2026-12-01) was OOM-killed; its partial
+> CSV is in `results/archive/` (D44).
 
 ## Layout
 
@@ -91,9 +86,9 @@ pipeline works end to end.
 
 | Weeks | Phase | Status |
 |---|---|---|
-| 1-2 | Setup and native-path check | in progress |
+| 1-2 | Setup and native-path check | done for Triton; QuTLASS/CUTLASS not built |
 | 3-4 | Knobs and harness | mostly in place (from week 0) |
-| 5 | Spread test, then the **gate** | protocol frozen; GEMM run restarts 2026-12-02 |
+| 5 | Spread test, then the **gate** | GEMM swept 2026-12-03: FAIL; quantizer families next |
 | 6-9 | Dataset and models | analysis code ready, no data |
 | 10-11 | Transfer pilot (first thing to cut) | not started |
 | 12 | Write-up | not started |
@@ -155,7 +150,7 @@ budget rule (decision D41) that starts the next recipe only if the time left
 exceeds 1.2x its estimate; a recipe that resumes with shapes already timed has
 its hours scaled up to the whole recipe before that estimate (D44). The first
 run (2026-12-01) was OOM-killed on its third shape; its partial CSV is in
-`results/archive/` and the run restarts on 2026-12-02 from an empty CSV. Start
+`results/archive/`, and the full run finished on 2026-12-03 (15.1 h). Start
 it in tmux, inside a user scope that survives an out-of-memory kill of one
 process (D44; systemd's default stops the whole scope, and the budget runner
 then logs the killed child and retries):
@@ -163,6 +158,8 @@ then logs the killed child and retries):
 ```bash
 systemd-run --user --scope -p OOMPolicy=continue \
     python scripts/run_gemm_budget.py > results/logs/gemm_budget_$(date +%F).log 2>&1
+# configs that killed the CUDA context on a finished shape: re-time them alone (D48)
+python scripts/run_spread.py --family gemm --recipes nvfp4-rn --retime-lost
 python scripts/run_spread.py --family quant     --recipes mxfp4-rn nvfp4-rn
 python scripts/run_spread.py --family had_quant --recipes mxfp4-rn-h32 nvfp4-rn-h16
 python scripts/analyze_spread.py results/*.csv
@@ -401,8 +398,8 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - [x] Backend interface and `backend` CSV column (Triton is the first backend)
 - [x] Clock rule: throttle reasons + 5% clock drop, re-time once, flag
 - [x] Clocks: unlocked protocol, warm-up, absolute clock floor
-- [ ] Quick sweep with correct clocks, noise table (week 1-2)
-- [ ] Cost/drift pilot before the full GEMM sweep (D38)
+- [x] Noise table with correct clocks (from the full GEMM sweep; the quick sweep was superseded)
+- [x] Cost/drift pilot before the full GEMM sweep (D38)
 - [ ] Build QuTLASS and CUTLASS for sm_120 (week 1-2)
 - [ ] Nsight check of the occupancy estimate (week 3-4)
 - [x] L2 eviction-hint knob for the GEMM (`EVICT`, decision D29)
@@ -411,6 +408,11 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - [x] Overnight OOM fixes: raw Kineto attribution, one process per shape, fixed shape order, scoped launch (D44)
 - [x] Cooldown guard stops at the warm-idle plateau, new CSV columns (D46)
 - [x] Overnight GEMM run: both recipes, 52 shapes each, 15.1 h (2026-12-02/03); one nvfp4 config lost to a launch timeout
+- [x] GEMM gate: FAIL (median 1.109x MXFP4, 1.022x NVFP4; p90 <= 1.167x)
+- [x] Lost-config re-time built (`--retime-lost`, D48)
+- [ ] Re-time the lost nvfp4 config (D48, night of 2026-12-03)
+- [ ] Quantizer sweeps: `quant` (mxfp4-rn, nvfp4-rn) and `had_quant` (mxfp4-rn-h32, nvfp4-rn-h16), then the gate over all families
+- [ ] Repro panel on 2-3 other nights (D43)
 - [x] Transfer at small N_cal: GBDT primary, ridge reported, phase-gated residuals (D47)
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
 - [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers

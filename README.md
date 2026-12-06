@@ -23,7 +23,8 @@ read, run and then rewritten as you go.
 > median >= 1.15 or p90 >= 1.5, so **GEMM: FAIL**, reported as a negative
 > result. The overall verdict waits on the quantizer families (`quant`,
 > `had_quant`), which are not swept yet. One nvfp4 config was lost to a
-> one-off GPU hang (Xid 8); it is re-timed with `--retime-lost` (D48).
+> one-off GPU hang (Xid 8); it was re-timed with `--retime-lost` (D48) on
+> 2026-12-06: ok on 10 inputs, 10.42 ms, clean clocks, gate numbers unchanged.
 > Earlier: the first overnight run (2026-12-01) was OOM-killed; its partial
 > CSV is in `results/archive/` (D44).
 
@@ -410,7 +411,7 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - [x] Overnight GEMM run: both recipes, 52 shapes each, 15.1 h (2026-12-02/03); one nvfp4 config lost to a launch timeout
 - [x] GEMM gate: FAIL (median 1.109x MXFP4, 1.022x NVFP4; p90 <= 1.167x)
 - [x] Lost-config re-time built (`--retime-lost`, D48)
-- [ ] Re-time the lost nvfp4 config (D48, night of 2026-12-03)
+- [x] Re-time the lost nvfp4 config (D48, 2026-12-06: ok, 10.42 ms, gate unchanged)
 - [ ] Quantizer sweeps: `quant` (mxfp4-rn, nvfp4-rn) and `had_quant` (mxfp4-rn-h32, nvfp4-rn-h16), then the gate over all families
 - [ ] Repro panel on 2-3 other nights (D43)
 - [x] Transfer at small N_cal: GBDT primary, ridge reported, phase-gated residuals (D47)

@@ -1,8 +1,0 @@
-Metadata-Version: 2.4
-Name: fp4cost
-Version: 0.1.0
-Summary: FP4 block-scaled kernel configs and cost models on consumer Blackwell (sm_120)
-License-Expression: MIT
-Requires-Python: >=3.10
-License-File: LICENSE
-Dynamic: license-file

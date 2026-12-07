@@ -2868,12 +2868,27 @@ GEMM timings. No threshold changed; no data altered or dropped.
 - Unattended-upgrade moved the driver to 595.112.07 overnight; NVML down until
   reboot. User accepts the new driver with a GEMM re-timing check (D49).
 
+### 2026-12-07 (afternoon)
+
+- Quantizer sweeps done on 595.112.07 (`quant`, `had_quant`; all configs ok,
+  no clock re-times). Gate over all families: FAIL in every family (swz/llama
+  medians 1.004-1.109, p90 1.029-1.167); log in
+  `results/logs/analyze_spread_all_2026-12-07.log`.
+- The rule's fallback (vLLM PR) is gone: the upstream PR was closed by its
+  author (SM120 now has CUTLASS, FlashInfer b12x and B12X NVFP4 backends). User's
+  call: no PR work; next are the D43 repro repeats, then the write-up plan and
+  opening the repo.
+- D43 panel built from the three sweeps: `results/repro/panel.json`, 36 blocks
+  (3 families x 2 recipes x row/swz x 3 shapes), 249 configs; fixed from now on.
+  The GEMM half compares against a 595.99.02 run 0 (D49).
+
 ---
 
 ## Open questions
 
 - None at the protocol level as of D49. The Triton GEMM sweep is in
   (2026-12-03; lost config re-timed 2026-12-06, D48). D49 GEMM
-  re-timing done (D50: accepted); quantizer sweeps running. Waiting on data: the repro repeats (D43), the
+  re-timing done (D50: accepted); quantizer sweeps done, gate fails in all
+  families; D43 panel built, repeats pending. Waiting on data: the repro repeats (D43), the
   CUTLASS/CUDA backends (RQ5, D42).
 

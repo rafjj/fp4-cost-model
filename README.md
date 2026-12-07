@@ -414,7 +414,7 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - [x] Re-time the lost nvfp4 config (D48, 2026-12-06: ok, 10.42 ms, gate unchanged)
 - [x] Driver 595.112.07 (D49): reboot, `check_env.py`, GEMM panel re-time: flag on the median test only, p90 1.53%, oracle unchanged -> accepted (D50)
 - [x] Quantizer sweeps: `quant` (mxfp4-rn, nvfp4-rn) and `had_quant` (mxfp4-rn-h32, nvfp4-rn-h16), then the gate over all families (2026-12-07, driver 595.112.07: all ok, no clock re-times; gate FAIL in every family, swz/llama medians 1.004-1.109, p90s 1.029-1.167)
-- [ ] Repro panel on 2-3 other nights (D43)
+- [ ] Repro panel on 2-3 other nights (D43): panel built 2026-12-07 (`results/repro/panel.json`, 36 blocks, 249 configs); run `repro_panel.py run` on each night, then `compare`
 - [x] Transfer at small N_cal: GBDT primary, ridge reported, phase-gated residuals (D47)
 - [ ] Split-K knob for the GEMM, vector-width knob for the quantizers (week 3-4)
 - [ ] `cutlass` backend: CUTLASS GEMM first, then QuTLASS quantizers

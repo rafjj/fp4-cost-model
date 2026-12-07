@@ -494,7 +494,7 @@ def build_report(df: pd.DataFrame, sources: list[str], demo: bool = False, bare:
                                     {"gate_pass": lambda v: "–" if v is None or (isinstance(v, float) and math.isnan(v))
                                      else ("pass" if v else "fail")}), "groups"))
 
-    head = ('<title>FP4 sweep monitor</title>\n<meta name="claude:viewport-fit-sides" content="cover">\n'
+    head = ('<title>FP4 sweep monitor</title>\n'
             f'<style>{CSS}</style>\n')
     body = f'<main class="wrap">{"".join(parts)}</main><div id="tip" role="tooltip" hidden></div><script>{JS}</script>'
     if bare:

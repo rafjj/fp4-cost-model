@@ -412,7 +412,7 @@ CUTLASS or the hand-written CUDA backend (two separate verdicts), GEMM first.
 - [x] GEMM gate: FAIL (median 1.109x MXFP4, 1.022x NVFP4; p90 <= 1.167x)
 - [x] Lost-config re-time built (`--retime-lost`, D48)
 - [x] Re-time the lost nvfp4 config (D48, 2026-12-06: ok, 10.42 ms, gate unchanged)
-- [ ] Driver 595.112.07 (D49): reboot, `check_env.py`, GEMM panel re-time (`repro_panel.py --dir results/driver_d49`)
+- [x] Driver 595.112.07 (D49): reboot, `check_env.py`, GEMM panel re-time: flag on the median test only, p90 1.53%, oracle unchanged -> accepted (D50)
 - [ ] Quantizer sweeps: `quant` (mxfp4-rn, nvfp4-rn) and `had_quant` (mxfp4-rn-h32, nvfp4-rn-h16), then the gate over all families
 - [ ] Repro panel on 2-3 other nights (D43)
 - [x] Transfer at small N_cal: GBDT primary, ridge reported, phase-gated residuals (D47)

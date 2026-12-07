@@ -77,6 +77,7 @@ exists, and every change is recorded here.
 | D47 | 2026-12-02 | Transfer at small N_cal: GBDT residual stays primary (decides RQ4/RQ5), ridge residual + ridge scratch reported; residuals phase-gated (applied only to test shapes in a phase the calibration covers) | built |
 | D48 | 2026-12-03 | Lost-config re-time: a config that killed the CUDA context on a finished shape is timed again on another night, alone, as attempt 3; the analysis uses it in place of the lost row only (never replaces the shape's attempt) and only if its block passes the clock rule | built |
 | D49 | 2026-12-07 | Driver 595.99.02 -> 595.112.07 (unattended upgrade) accepted: GEMM data stays on 595.99.02, everything after on 595.112.07; a GEMM-only repro panel (D43 rules, own folder) re-timed on the new driver before the quantizer sweeps checks for drift | decided |
+| D50 | 2026-12-07 | D49 panel outcome: flag on the median ratio test alone (0.51% vs 2 x 0.14% within-run), p90 1.53% <= 2.5%, oracle unchanged in all 12 blocks; user accepts the GEMM data on 595.112.07 and starts the quantizer sweeps. Panel runner bug fixed: one CSV per block | decided |
 
 ---
 
@@ -2677,6 +2678,33 @@ changes; no data is altered or dropped.
 
 **Status.** Decided; runs after the reboot.
 
+### D50. D49 panel outcome: accept, after fixing the panel runner
+
+**In short.** The D49 GEMM panel flagged on the median ratio-drift test
+alone. Per the user's rule given before the full panel ran ("if it still
+flags on the median test alone, accept the data and run the quantizer
+sweep"), the GEMM data stands and the quantizer sweeps run on 595.112.07.
+
+**Bug found.** The first D49 run (`results/driver_d49/`, 10:58) timed only the
+6 `row` blocks of the 12-block panel: `repro_panel.py run` wrote every block
+of a family to one CSV, and the sweep resumes per (backend, family, recipe,
+shape), so the `row` block of a shape marked its `swz` block as done (42 of 83
+pairs). Fixed: one CSV per panel block (family, recipe, pipeline). The sweep's
+own resume key is unchanged (a full sweep times all configs of a shape in one
+call). The same bug would have halved the D43 repro repeats.
+
+**Full panel** (`results/driver_d49_full/`, 11:32, same panel.json, 83 pairs):
+ratio drift median 0.51% (limit 2 x within-run 0.14% = 0.28%: fails), p90
+1.53% (limit 2.5%: passes); raw drift median 0.27%, p90 1.34%; fastest config
+unchanged and oracle regret 0 in all 12 blocks (row and swz). The row-only
+run gave the same picture (median 0.42%, p90 1.27%).
+
+**Reading.** The median test is strict on this GPU because within-run noise is
+very low; drift of ~0.5% is reported in the write-up as the driver effect on
+GEMM timings. No threshold changed; no data altered or dropped.
+
+**Status.** Decided (user, 2026-12-07); quantizer sweeps started.
+
 ---
 
 ## Steps taken
@@ -2845,7 +2873,7 @@ changes; no data is altered or dropped.
 ## Open questions
 
 - None at the protocol level as of D49. The Triton GEMM sweep is in
-  (2026-12-03; lost config re-timed 2026-12-06, D48). Next: reboot onto
-  driver 595.112.07, the D49 GEMM re-timing, then the quantizer sweep. Waiting on data: the repro repeats (D43), the
+  (2026-12-03; lost config re-timed 2026-12-06, D48). D49 GEMM
+  re-timing done (D50: accepted); quantizer sweeps running. Waiting on data: the repro repeats (D43), the
   CUTLASS/CUDA backends (RQ5, D42).
 

@@ -13,6 +13,7 @@ The original sweep is run 0.
 """
 
 import argparse
+import re
 import glob
 import json
 import os
@@ -64,7 +65,11 @@ def run():
     be, dev = get_backend("triton"), device_info()
     stamp = time.strftime('%Y%m%d_%H%M')
     for p in panel:
-        out = os.path.join(DIR, f"run_{stamp}_{p['family']}.csv")     # one CSV per family: columns differ
+        # One CSV per panel block (family, recipe, pipeline). The sweep resumes and re-times per
+        # (family, recipe, shape) inside its CSV, so blocks sharing a CSV would skip each other:
+        # the row block of a shape marked its swz block as done (found in the D49 run, 2026-12-07).
+        blk = re.sub(r"[^A-Za-z0-9.-]+", "-", f"{p['family']}_{p['recipe']}_{p.get('pipeline', 'all')}")
+        out = os.path.join(DIR, f"run_{stamp}_{blk}.csv")
         rec = parse_recipe(p["recipe"].removesuffix("-ocp"))
         space = {c.key(): c for c in be.config_space(p["family"], rec)}
         cfgs = [space[k] for k in p["configs"]]

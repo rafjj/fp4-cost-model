@@ -5,3 +5,6 @@ __pycache__/
 results/*
 !results/.gitkeep
 CLAUDE.md
+*.egg-info/
+build/
+dist/

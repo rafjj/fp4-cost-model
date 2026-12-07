@@ -3,6 +3,8 @@ name = "fp4cost"
 version = "0.1.0"
 description = "FP4 block-scaled kernel configs and cost models on consumer Blackwell (sm_120)"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
 
 [tool.setuptools.packages.find]
 include = ["fp4cost*"]

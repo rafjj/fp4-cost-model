@@ -243,3 +243,7 @@ Not pursued after the gate failed (code exists where noted):
 - RQ2 model comparison (`models.evaluate`), RQ4 transfer pilot on rented GPUs (`models.evaluate_transfer`)
 - `cutlass` (CUTLASS + QuTLASS) and hand-written `cuda` backends, RQ5
 - Split-K, vector-width and persistent-scheduling knobs; Nsight occupancy check; end-to-end linear-layer check
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).

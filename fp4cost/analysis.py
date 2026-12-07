@@ -13,8 +13,9 @@ shapes are built to make config choice matter, so they are reported as a
 separate stress-test shape set and never count toward it.
 
 The gate pools all Llama shapes of a (backend, family, recipe, pipeline): 40 GEMM
-shapes, 20 quantizer shapes (10 token counts incl. decode, D37; pipeline, D45). It used to group by L2 regime as well (3-11 shapes per
-group, p90 close to the max, a family passing if any of 6 groups passed). The
+shapes, 20 quantizer shapes (10 token counts incl. decode, D37; pipeline, D45).
+It used to group by L2 regime as well (3-11 shapes per group, p90 close to the
+max, a family passing if any of 6 groups passed). The
 per-regime numbers are still computed for every group by regime_breakdown():
 always reported, descriptive only, never part of the verdict (D35).
 

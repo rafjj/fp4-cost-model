@@ -79,16 +79,18 @@ def load_panel(path: str) -> list[dict]:
 
 
 def _panel_rows(df: pd.DataFrame, panel: list[dict], run: str) -> pd.DataFrame:
-    ok = apply_clock_rule(df)
+    ok = _with_shape_set(apply_clock_rule(df))      # adds the layout pipeline (D45), as build_panel does
     ok = ok[ok["status"] == "ok"]
     rows = []
     for p in panel:
         cols = [f"shape_{k}" for k in p["shape"]]
         g = ok[(ok["family"] == p["family"]) & (ok["recipe"] == p["recipe"]) & ok["config"].isin(p["configs"])]
+        if "pipeline" in p:     # a block is one pipeline: never mix in a same-named config of the other
+            g = g[g["pipeline"] == p["pipeline"]]
         for c, v in zip(cols, p["shape"].values()):
             g = g[g[c].astype(float) == float(v)]      # families pooled: other columns may be NaN
         for _, r in g.iterrows():
-            rows.append({"run": run, "family": p["family"], "recipe": p["recipe"], "pipeline": p.get("pipeline", "row"),
+            rows.append({"run": run, "family": p["family"], "recipe": p["recipe"], "pipeline": p.get("pipeline", r["pipeline"]),
                          "shape": "x".join(str(v) for v in p["shape"].values()), "config": r["config"],
                          "oracle": p["oracle"], "t": r["median_us"],
                          "t_a": r.get("median_a_us", math.nan), "t_b": r.get("median_b_us", math.nan)})

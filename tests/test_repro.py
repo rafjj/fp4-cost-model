@@ -50,3 +50,19 @@ def test_large_config_dependent_drift_is_flagged(sweep):
     s = r["summary"]
     assert s["n_pairs"] > 0 and s["ratio_drift_p90"] > REPRO_P90_MAX and s["verdict"] == "flag"
     assert set(r["stability"]["run"]) == {"sweep", "n1", "n2"}
+
+
+
+def test_compare_keeps_pipelines_apart(sweep):
+    """A config name present in both pipelines must only be read in its own panel block (D45)."""
+    import pandas as pd
+    from fp4cost.repro import _panel_rows
+    p = next(b for b in build_panel(sweep, gemm_shapes(36)) if b["pipeline"] == "row")
+    clash = sweep[sweep["config"].isin(p["configs"])].copy()
+    clash["cfg_LAYOUT"] = "swz"                       # same names, other pipeline, 10x slower
+    for c in ("median_us", "median_a_us", "median_b_us"):
+        clash[c] = clash[c] * 10
+    own = _panel_rows(sweep, [p], "run")
+    mixed = _panel_rows(pd.concat([sweep, clash], ignore_index=True), [p], "run")
+    assert len(own) > 0 and len(mixed) == len(own)
+    assert np.allclose(sorted(mixed["t"]), sorted(own["t"]))

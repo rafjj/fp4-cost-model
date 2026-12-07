@@ -23,8 +23,10 @@ Inputs follow ``fp4cost.reference.QTensor``: packed [rows, K/2] uint8 codes and
 [rows, K/G] scales (uint8 E8M0 for mxfp4, float8_e4m3fn for nvfp4). For nvfp4
 the two FP32 tensor scales are folded into one ``alpha`` applied in the epilogue.
 
-TODO (from the plan): split-K, persistent scheduling, a CUTLASS sm_120 backend
-for comparison, and fusing the quantizer into the A-operand prologue.
+Out of scope after the gate (no family passed; see README.md and
+docs/decision-log.md): split-K, persistent scheduling, a CUTLASS sm_120 backend
+for comparison, and fusing the quantizer into the A-operand prologue. They were
+in the original plan and were not started.
 """
 
 from __future__ import annotations

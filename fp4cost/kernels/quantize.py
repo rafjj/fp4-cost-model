@@ -16,7 +16,8 @@ Knobs exposed:
 Grid: (cdiv(M, BLOCK_M), K // BLOCK_K). The program count G drives the wave
 structure on a 36-SM card; see ``fp4cost.features``.
 
-Not yet covered (TODO in the plan):
+Out of scope after the gate (no family passed; see README.md and
+docs/decision-log.md), in the original plan and not started:
   * column-wise (transposed) output layout for Wgrad
   * the tensor-wide amax pass for NVFP4 (the kernel takes the global scale as input)
 """

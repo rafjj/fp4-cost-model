@@ -129,7 +129,7 @@ def main():
     for fmt, v in verdicts.items():
         print(f"  {fmt}: {v}")
     print(f"PTX/SASS written to {args.dump}/")
-    print("If emulated: use the CUTLASS sm_120 block-scaled GEMM for family C (see README, week 1-2).")
+    print("If emulated: use the CUTLASS sm_120 block-scaled GEMM for family C (see docs/decision-log.md, D2).")
 
 
 if __name__ == "__main__":

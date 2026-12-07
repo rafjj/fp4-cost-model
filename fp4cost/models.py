@@ -25,7 +25,8 @@ Methods (the plan's trimmed baseline set):
   gbdt_eff    gbdt_phys features, but predicts log(latency / roofline): the analytic roofline
               supplies the scale and the trees learn only the efficiency (decision D20)
   wave        per-config linear model in wave terms, a simplified WaveTune-style
-              baseline (NOT a reproduction of the paper; extend it in week 6-7)
+              baseline (NOT a reproduction of the paper; not extended, since RQ2 was not run
+              after the gate failed)
 
 All models predict log(latency) and only their ranking is used.
 """

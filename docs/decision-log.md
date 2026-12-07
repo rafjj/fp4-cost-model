@@ -28,43 +28,43 @@ exists, and every change is recorded here.
 
 | # | Date | Decision | Status |
 |---|---|---|---|
-| D1 | 2026-11-23 | Load NVFP4 scales as raw bytes so the Triton GEMM compiles on sm_120 | done `d036409` |
+| D1 | 2026-11-23 | Load NVFP4 scales as raw bytes so the Triton GEMM compiles on sm_120 | done `4c1740a` |
 | D2 | 2026-11-23 | Keep the GEMM on Triton: it uses the native FP4 tensor-core instruction | done |
-| D3 | 2026-11-23 | Only the Llama shapes decide the gate; wave-boundary shapes are a stress test | done `4f9a5c0` |
-| D4 | 2026-11-23 | Oracle noise guard: choose on half the samples, score on the other half | done `4f9a5c0`, `114e4ee` |
-| D5 | 2026-11-23 | RQ2-RQ4 success criteria fixed in code before data | done `4f9a5c0` |
-| D6 | 2026-11-24 | RQ2's threshold is read from one constant, not hardcoded | done `114e4ee` |
-| D7 | 2026-11-24 | RQ3: an illegal config is a separate outcome, but its numbers are kept | done `114e4ee` |
-| D8 | 2026-11-24 | Kernel backends behind one interface; every CSV row names its backend | done `29ad1e5` |
-| D9 | 2026-11-24 | Two CUDA backends: CUTLASS + QuTLASS as reference, hand-written CUDA alongside; new RQ5 | planned `407d1f8`, `635f105` |
-| D10 | 2026-11-24 | Follow the plan's order: MXFP4 GEMM first, then the quantizers | done `635f105` |
-| D11 | 2026-11-24 | HTML monitor for results; figures for the repo only from real data | done `ad6265d` |
-| D12 | 2026-11-24 | Clock rule: re-time once, then flag, shapes hit by throttling or a clock drop | done `635f105`, amended by D14 |
+| D3 | 2026-11-23 | Only the Llama shapes decide the gate; wave-boundary shapes are a stress test | done `93f48c3` |
+| D4 | 2026-11-23 | Oracle noise guard: choose on half the samples, score on the other half | done `93f48c3`, `bfa84d5` |
+| D5 | 2026-11-23 | RQ2-RQ4 success criteria fixed in code before data | done `93f48c3` |
+| D6 | 2026-11-24 | RQ2's threshold is read from one constant, not hardcoded | done `bfa84d5` |
+| D7 | 2026-11-24 | RQ3: an illegal config is a separate outcome, but its numbers are kept | done `bfa84d5` |
+| D8 | 2026-11-24 | Kernel backends behind one interface; every CSV row names its backend | done `df6b76a` |
+| D9 | 2026-11-24 | Two CUDA backends: CUTLASS + QuTLASS as reference, hand-written CUDA alongside; new RQ5 | planned `ccc32f3`, `6b68cb8` |
+| D10 | 2026-11-24 | Follow the plan's order: MXFP4 GEMM first, then the quantizers | done `6b68cb8` |
+| D11 | 2026-11-24 | HTML monitor for results; figures for the repo only from real data | done `9d69cae` |
+| D12 | 2026-11-24 | Clock rule: re-time once, then flag, shapes hit by throttling or a clock drop | done `6b68cb8`, amended by D14 |
 | D13 | 2026-11-24 | Run every GPU with clocks unlocked | done |
 | D14 | 2026-11-24 | Warm the GPU up before timing; absolute clock floor at 65% of max; every reading counts | done |
-| D15 | 2026-11-24 | Fixed seeds; check correctness on 10 inputs per config; fuzz in pytest | done `6eaf5a1` |
-| D16 | 2026-11-24 | The NVFP4 mismatch was a reference bug: compute scales with true division | done `4c83aa8` |
-| D17 | 2026-11-24 | Time kernels with CUPTI kernel durations instead of CUDA events | done `600394e` |
+| D15 | 2026-11-24 | Fixed seeds; check correctness on 10 inputs per config; fuzz in pytest | done `35f9211` |
+| D16 | 2026-11-24 | The NVFP4 mismatch was a reference bug: compute scales with true division | done `8f39ebe` |
+| D17 | 2026-11-24 | Time kernels with CUPTI kernel durations instead of CUDA events | done `e60f747` |
 | D18 | 2026-11-24 | Keep 30 repetitions per config; the split-half noise guard is enough | done |
-| D19 | 2026-11-26 | Occupancy follows the CUDA occupancy calculator, checked against the driver; sm_12x caps at 24 CTAs/SM | done `e99d12e` |
-| D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `27feeba`, `f825b2b` |
-| D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done `6a74476` |
-| D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done `862791f` |
-| D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done `f963192`, `12f1ef2` |
-| D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done `a3bfcca` |
-| D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done `37e94eb` |
-| D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done `d1ae6d8` |
-| D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done `26f310c` |
-| D28 | 2026-11-26 | A config that kills the CUDA context gets a crash row; restart runs the rest of the shape and never that config | done `a5ca999` |
-| D29 | 2026-11-26 | GEMM knob EVICT: L2 eviction hints (none / keep A, stream B); doubles the GEMM config space | done `606249d` |
-| D30 | 2026-11-26 | Keep small-BLOCK_K quantizer configs despite narrow scale stores; add a scale-bytes-per-row feature; layout question opened | done `c9ab3b4` |
-| D31 | 2026-11-26 | Review fixes: NVML handle via the device UUID, SR seed in `Backend.quantize`, `n_regs` tested against the driver, script cleanups | done `734d27a` |
-| D32 | 2026-11-26 | Sweep checks poison output buffers and cover every GEMM tile; `evaluate()` scores each (context, shape) separately | done `9f9ebab` |
-| D33 | 2026-12-01 | Clean L2 flush: read a never-written buffer >= 2x L2 instead of `zero_()`; verified with Nsight Compute | done `8e74de2` |
-| D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done `8e74de2` |
-| D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done `55e404e` |
+| D19 | 2026-11-26 | Occupancy follows the CUDA occupancy calculator, checked against the driver; sm_12x caps at 24 CTAs/SM | done `7dd394d` |
+| D20 | 2026-11-26 | GBDT physics features gain roofline time and intensity over ridge; new `gbdt_eff` variant predicts efficiency | done `970fef8`, `903ad35` |
+| D21 | 2026-11-26 | `models.evaluate()` applies D4's split-half guard: pick and oracle on half A, regret on half B | done `9ec977e` |
+| D22 | 2026-11-26 | RQ2: a static config that is not ok on a test shape is counted (`n_illegal`); `static_fb` falls back; one static ranking for gate and RQ2 | done `ec3e7fd` |
+| D23 | 2026-11-26 | RQ2 verdict on GroupKFold over (M, N, K) shapes; leave-one-(N, K)-out reported right under as a robustness check | done `c60eb0d`, `a6479e6` |
+| D24 | 2026-11-26 | The wave model fits relative error (rows scaled by 1/y), like the GBDTs fit log time | done `598c3f8` |
+| D25 | 2026-11-26 | GBDT knob features by type: numeric as is, booleans 0/1, strings categorical | done `c49a500` |
+| D26 | 2026-11-26 | GEMM correctness check adds an element-wise bound; GEMM fuzz covers 6 configs and ragged shapes | done `35ce3e5` |
+| D27 | 2026-11-26 | Kernels refuse strided columns and are tested on strided/misaligned views; sweep failure handling tested; lost CUDA context stops the sweep | done `7897584` |
+| D28 | 2026-11-26 | A config that kills the CUDA context gets a crash row; restart runs the rest of the shape and never that config | done `7107db5` |
+| D29 | 2026-11-26 | GEMM knob EVICT: L2 eviction hints (none / keep A, stream B); doubles the GEMM config space | done `26c5155` |
+| D30 | 2026-11-26 | Keep small-BLOCK_K quantizer configs despite narrow scale stores; add a scale-bytes-per-row feature; layout question opened | done `5ccfc91` |
+| D31 | 2026-11-26 | Review fixes: NVML handle via the device UUID, SR seed in `Backend.quantize`, `n_regs` tested against the driver, script cleanups | done `012b2e9` |
+| D32 | 2026-11-26 | Sweep checks poison output buffers and cover every GEMM tile; `evaluate()` scores each (context, shape) separately | done `4c47ecc` |
+| D33 | 2026-12-01 | Clean L2 flush: read a never-written buffer >= 2x L2 instead of `zero_()`; verified with Nsight Compute | done `653717e` |
+| D34 | 2026-12-01 | Cooldown guard before each shape's warm-up (T_base + 5 C, 45 s cap, from a measured cooling curve); within-block clock drift logged; chunking deferred | done `653717e` |
+| D35 | 2026-12-01 | Gate pools all Llama shapes per (backend, family, recipe); per-regime breakdown always reported, never decides | done `39341f6` |
 | D36 | 2026-12-01 | EVICT: top-k from a pilot rejected; full cross kept (1020 GEMM configs); fixed stratified subset documented as the fallback if the quick sweep's cost exceeds the estimate by > 3x | decided; full cross is what's built |
-| D37 | 2026-12-01 | Decode-size shapes M = 1, 16, 32, 64 in the Llama set of both families (gate: 40 GEMM, 20 quantizer shapes); quick runs take smallest/median/largest | done `b04fc10` |
+| D37 | 2026-12-01 | Decode-size shapes M = 1, 16, 32, 64 in the Llama set of both families (gate: 40 GEMM, 20 quantizer shapes); quick runs take smallest/median/largest | done `7795fee` |
 | D38 | 2026-12-01 | Sized pilot for the D34/D36 checks: o_proj M = 1 and gate_up M = 8192, MXFP4, all 1020 configs, 30 reps, cold Triton cache; decision rules fixed before the run; quarantined from the analysis | done; chunking no, compile ok, timing over the D36 limit (revisit pending) |
 | D39 | 2026-12-01 | D38 revisit: user accepts ~8.4 h for the full GEMM sweep (both recipes), 10 h ceiling; full cross kept; six options to cut time logged, none built | decided |
 | D40 | 2026-12-01 | One "within 5%": RQ4 uses RQ2's share criterion (>= 80% of Llama shapes within 5%) over every k in 1..64; both RQs scored on the Llama set, stress shapes on the side; rq4_verdict has 5 explicit outcomes; median is a diagnostic | done |
@@ -98,7 +98,7 @@ the scales as `uint8` and bitcasts them to `float8e4nv`. The result lowers to th
 native `OMMA.SF...UE4M3.4X` instruction and all GEMM tests pass.
 Code: `fp4cost/kernels/gemm.py`.
 
-**Status.** Done, `d036409`.
+**Status.** Done, `4c1740a`.
 
 ---
 
@@ -138,7 +138,7 @@ sets `gate_pass` only for the Llama set. The gate thresholds stay as in the
 plan: median speedup >= 1.15 or p90 >= 1.5, per family and per L2 regime.
 Code: `fp4cost/analysis.py`. (Grouping changed by D35: all L2 regimes pooled.)
 
-**Status.** Done, `4f9a5c0`.
+**Status.** Done, `93f48c3`.
 
 ---
 
@@ -161,7 +161,7 @@ repeated random splits (breaks the time interleaving). We kept the single
 even/odd split as cheap and already tested; the noise table from the first real
 sweep will show whether it is enough.
 
-**Status.** Done, `4f9a5c0`; choice confirmed `114e4ee`.
+**Status.** Done, `93f48c3`; choice confirmed `bfa84d5`.
 
 ---
 
@@ -179,7 +179,7 @@ is no longer a test.
 of the oracle at k <= 4 on >= 80% of held-out shapes; RQ3 > 5% slower on >= 20%
 of shapes; RQ4 within 5% with <= half the measurements needed from scratch.
 
-**Status.** Done, `4f9a5c0`.
+**Status.** Done, `93f48c3`.
 
 ---
 
@@ -195,7 +195,7 @@ nothing.
 reports `share_within` plus the threshold used. `rq2_verdict` refuses output
 computed at a different threshold.
 
-**Status.** Done, `114e4ee`.
+**Status.** Done, `bfa84d5`.
 
 ---
 
@@ -218,7 +218,7 @@ only, reports `n_illegal` and `share_illegal` separately, and adds
 `results/rq3_detail.csv`. An early version counted illegal configs as slower;
 it was corrected the same day after clarifying the intent.
 
-**Status.** Done, `114e4ee`.
+**Status.** Done, `bfa84d5`.
 
 ---
 
@@ -238,7 +238,7 @@ row has a `backend` column; all analysis groups by backend, so configs are
 never compared across backends, and the gate applies per backend.
 `models.evaluate()` refuses mixed-backend data. `run_spread.py --backend`.
 
-**Status.** Done, `29ad1e5`.
+**Status.** Done, `df6b76a`.
 
 ---
 
@@ -268,7 +268,7 @@ expertise, which is a goal in its own right.
   a CuTe-based quantizer would be needed. Reading the plan corrected both: GEMM
   first (D10), and QuTLASS already provides the quantizers.
 
-**Status.** Planned; README `407d1f8`, corrected `635f105`.
+**Status.** Planned; README `ccc32f3`, corrected `6b68cb8`.
 
 ---
 
@@ -285,7 +285,7 @@ schedule slips. The quantizers are rated likely to show little spread.
 then the quantizer families. The README timeline mirrors the plan's six phases
 with a status per item.
 
-**Status.** Done, `635f105`.
+**Status.** Done, `6b68cb8`.
 
 ---
 
@@ -306,7 +306,7 @@ toy simulator and says so on the page. A copy is published as a private
 claude.ai page for remote viewing. Figures committed to the repo must come from
 real data and state their source run (GPU, clocks, date, commit).
 
-**Status.** Done, `ad6265d`. Figure export: later.
+**Status.** Done, `9d69cae`. Figure export: later.
 
 ---
 
@@ -338,7 +338,7 @@ drop runs where clocks fall below a threshold; this makes that concrete.
   without the rule as a robustness check.
 - Constants `CLOCK_DROP`, `THROTTLE_BAD` in `fp4cost/analysis.py`.
 
-**Status.** Done, `635f105`. The first real sweep exposed a gap; see D14.
+**Status.** Done, `6b68cb8`. The first real sweep exposed a gap; see D14.
 
 ---
 
@@ -442,7 +442,7 @@ nothing looks wrong.
 - Validated: the quick sweep re-run after 40 s of idle (P8) timed every shape
   in P1 at 2745-2760 MHz, with 1.0 s of warm-up each (the first run: 247 MHz).
 
-**Status.** Done. `f389eeb` (warm-up, floor, NVML limits), then the 65% value and
+**Status.** Done. `de6cb64` (warm-up, floor, NVML limits), then the 65% value and
 the removal of the idle exclusion in the commit right after it.
 
 ---
@@ -475,7 +475,7 @@ barely depends on the values it processes.
 - A mismatch means the kernel and `reference.py` disagree, not that the kernel
   is wrong: debugging checks both against the format spec.
 
-**Status.** Done, `6eaf5a1`. Code:
+**Status.** Done, `35f9211`. Code:
 `fp4cost/inputs.py`, pass 1 of `fp4cost/harness/sweep.py`, `tests/test_fuzz.py`.
 1000 seeds x 5 round-to-nearest recipes x 3 configs pass bit-exact. The NVFP4
 mismatch that motivated it was solved separately (D16).
@@ -515,7 +515,7 @@ differently on CPU and GPU, so the CPU tests could never catch it.
   is wrong (D15's last point). And the reference must be device-independent,
   which is now tested.
 
-**Status.** Done, `4c83aa8`.
+**Status.** Done, `8f39ebe`.
 
 ---
 
@@ -559,7 +559,7 @@ second quick sweep 78% of the medians sat exactly on a 1.024 us grid.
   exactly 8.192 us; best-to-worst spread 2.76x with CUPTI vs 2.00x with events
   (quantizer), 2.64x vs 2.43x (NVFP4 GEMM); no medians on the 1 us grid.
 
-**Status.** Done, `600394e`.
+**Status.** Done, `e60f747`.
 
 ---
 
@@ -646,7 +646,7 @@ CTA.
 - This is theoretical occupancy. Achieved occupancy in Nsight is still a
   separate check (README, weeks 3-4).
 
-**Status.** Done, `e99d12e`. The derived columns in
+**Status.** Done, `7dd394d`. The derived columns in
 `results/triton_quant_nvidia_geforce_rtx_5060_ti_quick.csv` were computed
 with the old formula; the next sweep replaces them.
 
@@ -707,7 +707,7 @@ narrow range across sizes.
   watching on real data; an extrapolation split may deserve a place in the
   RQ2 report.
 
-**Status.** Done: features in `27feeba`; `gbdt_eff` in `f825b2b`. The table
+**Status.** Done: features in `970fef8`; `gbdt_eff` in `903ad35`. The table
 above predates D21 (no split-half guard in `evaluate()`).
 
 ---
@@ -747,7 +747,7 @@ compares a chosen config with the oracle is computed the same way.
   for most methods). The extra noise draws also changed the toy data, so
   these numbers are not directly comparable with D20's table.
 
-**Status.** Done, `6a74476`.
+**Status.** Done, `9ec977e`.
 
 ---
 
@@ -789,7 +789,7 @@ configs.
   on all of them, by design: a static default has to run everywhere it was
   seen.
 
-**Status.** Done, `862791f`.
+**Status.** Done, `ec3e7fd`.
 
 ---
 
@@ -840,8 +840,8 @@ decides, the projection split is reported.
   gbdt_eff 2.4% vs 4.5%, gbdt_phys 4.1% vs 5.8%, gbdt 5.9% vs 5.8%. Per
   projection, gbdt_phys reached 17% on `gate_up` and 12% on `down`.
 
-**Status.** Done. Split option in `f963192`; both splits, verdict rule and
-printing in `12f1ef2`.
+**Status.** Done. Split option in `c60eb0d`; both splits, verdict rule and
+printing in `a6479e6`.
 
 ---
 
@@ -885,8 +885,8 @@ RQ2 look better for the other methods than it should.
   formulation (README caveat). The relative-error fit should carry over when
   that is built.
 
-**Status.** Done, `a3bfcca`; the weight conventions per library are in
-`rel_lstsq`'s docstring (`d603076`).
+**Status.** Done, `598c3f8`; the weight conventions per library are in
+`rel_lstsq`'s docstring (`06c2b99`).
 
 ---
 
@@ -917,7 +917,7 @@ number invents an order that the trees then split on.
 - On the current knobs the evaluation is identical to before (checked on
   the toy sweep: same regret, share and tau for every method).
 
-**Status.** Done, `37e94eb`.
+**Status.** Done, `c49a500`.
 
 ---
 
@@ -965,7 +965,7 @@ kernel as correct, which CLAUDE.md's first rule exists to prevent.
   a 256 x 28672 output while the element-wise bound fails it, and that a
   single sign flip and a NaN fail.
 
-**Status.** Done, `d1ae6d8`.
+**Status.** Done, `35ce3e5`.
 
 ---
 
@@ -1009,7 +1009,7 @@ test.
 - On restart the sweep would have run the crashing config again; resolved by
   D28.
 
-**Status.** Done, `26f310c`.
+**Status.** Done, `7897584`.
 
 ---
 
@@ -1044,7 +1044,7 @@ placeholder rows for configs that were never tested.
   retried, one row per config), two crashing configs over three runs, and
   the clock rule with crash rows in both positions.
 
-**Status.** Done, `a5ca999`.
+**Status.** Done, `7107db5`.
 
 ---
 
@@ -1094,7 +1094,7 @@ shape dependence the project studies.
   space changed (the drawn config was more than 2x slower); they now set it to
   half the shape's fastest time.
 
-**Status.** Done, `606249d`.
+**Status.** Done, `26c5155`.
 
 ---
 
@@ -1936,7 +1936,7 @@ full cross x layout.
 - The scale layout was an open question since D30. I leaned towards
   swizzled-only, with a row-major ablation.
 - **Feasibility check** (`scripts/check_swizzle.py`, `results/logs/check_swizzle.log`,
-  commit `1072b34`):
+  commit `825531b`):
   - swizzled loads keep the native `OMMA.SF` path and are bit-identical;
   - the best config per prefill shape is 14-19% faster and is a different
     config, so the layout changes rankings;

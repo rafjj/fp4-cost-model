@@ -9,6 +9,7 @@ from fp4cost.analysis import (GATE_GROUP, GATE_MEDIAN, GATE_P90, GATE_PIPELINE, 
 
 CSV = os.path.join(ROOT, "results", "triton_gemm_nvidia_geforce_rtx_5060_ti.csv")
 OUT = sys.argv[1]  # directory for gate/shapes/tiles/rq3/run.json (e.g. results/viz)
+os.makedirs(OUT, exist_ok=True)
 CODE = open(__file__).read()
 RECIPE = {"mxfp4-rn-ocp": "MXFP4", "nvfp4-rn": "NVFP4"}
 

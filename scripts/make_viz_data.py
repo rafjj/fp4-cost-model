@@ -1,12 +1,13 @@
 """Build the dashboard's data files from the Triton GEMM sweep CSV, with the project's own
 analysis functions (fp4cost.analysis), so every number matches analyze_spread.py."""
-import json, math, sys
+import json, math, os, sys
 import pandas as pd
-sys.path.insert(0, "/home/jj/fp4-cost-model")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
 from fp4cost.analysis import (GATE_GROUP, GATE_MEDIAN, GATE_P90, GATE_PIPELINE, RQ5_DECODE_MAX_M, _speedups,
                               _with_shape_set, apply_clock_rule, layout_table, rq3_table, spread_table)
 
-CSV = "/home/jj/fp4-cost-model/results/triton_gemm_nvidia_geforce_rtx_5060_ti.csv"
+CSV = os.path.join(ROOT, "results", "triton_gemm_nvidia_geforce_rtx_5060_ti.csv")
 OUT = sys.argv[1]  # directory for gate/shapes/tiles/rq3/run.json (e.g. results/viz)
 CODE = open(__file__).read()
 RECIPE = {"mxfp4-rn-ocp": "MXFP4", "nvfp4-rn": "NVFP4"}
@@ -79,7 +80,7 @@ dump("rq3", [{"pipeline": r.pipeline, "regime": r.regime, "src": RECIPE[r.src], 
              for r in r3.itertuples()])
 
 # run facts
-b = json.load(open("/home/jj/fp4-cost-model/results/triton_gemm_budget.json"))
+b = json.load(open(os.path.join(ROOT, "results", "triton_gemm_budget.json")))
 dump("run", [{"recipe": RECIPE.get(x["recipe"] + "-ocp", RECIPE.get(x["recipe"])), "hours": round(x["hours"], 2),
               "shapes": x["shapes_timed"], "configs_per_shape": x["configs"],
               "rows_ok": int((raw["recipe"].map(lambda v: RECIPE[v]) == RECIPE.get(x["recipe"] + "-ocp", RECIPE.get(x["recipe"]))).where(raw["status"] == "ok", False).sum()),

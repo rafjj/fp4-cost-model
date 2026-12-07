@@ -100,3 +100,19 @@ def run_facts(x):
 
 
 dump("run", [run_facts(x) for x in b["recipes"]], inp="results/triton_gemm_budget.json and the sweep CSV")
+
+# all three kernel families vs the gate (GEMM, quantizer, Hadamard + quantizer), from their own sweep CSVs
+FAMILY = {"gemm": "GEMM", "quant": "Quantizer", "had_quant": "Hadamard + quantizer"}
+RECIPE_ALL = {**RECIPE, "mxfp4-rn-h32-ocp": "MXFP4 + H32", "nvfp4-rn-h16": "NVFP4 + H16"}
+FAM_CSV = {f: os.path.join(ROOT, "results", f"triton_{f}_nvidia_geforce_rtx_5060_ti.csv") for f in FAMILY}
+fam_raw = pd.concat([raw] + [pd.read_csv(FAM_CSV[f], low_memory=False) for f in ("quant", "had_quant")],
+                    ignore_index=True)
+spa = spread_table(fam_raw)
+dump("families", [{"family": FAMILY[r.family], "recipe": RECIPE_ALL[r.recipe], "pipeline": r.pipeline,
+                   "shape_set": r.shape_set, "n_shapes": int(r.n_shapes), "n_configs": int(r.n_configs),
+                   "speedup_median": round(float(r.speedup_median), 3), "speedup_p90": round(float(r.speedup_p90), 3),
+                   "gate_median": GATE_MEDIAN, "gate_p90": GATE_P90,
+                   "gate_pass": None if r.gate_pass is None else bool(r.gate_pass), "decides": bool(r.gate_decides)}
+                  for r in spa.itertuples()],
+     inp="results/triton_{gemm,quant,had_quant}_nvidia_geforce_rtx_5060_ti.csv (GEMM 2026-12-02/03 on driver "
+         "595.99.02; quantizers 2026-12-07 on 595.112.07, D49/D50)")

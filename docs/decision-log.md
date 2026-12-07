@@ -2876,7 +2876,7 @@ GEMM timings. No threshold changed; no data altered or dropped.
   `results/logs/analyze_spread_all_2026-12-07.log`.
 - The rule's fallback (vLLM PR) is gone: the upstream PR was closed by its
   author (SM120 now has CUTLASS, FlashInfer b12x and B12X NVFP4 backends). User's
-  call: no PR work; next are the D43 repro repeats, then the write-up plan and
+  call: no PR work; next are the D43 repro repeats, then the final report and
   opening the repo.
 - D43 panel built from the three sweeps: `results/repro/panel.json`, 36 blocks
   (3 families x 2 recipes x row/swz x 3 shapes), 249 configs; fixed from now on.

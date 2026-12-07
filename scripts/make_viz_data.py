@@ -80,11 +80,23 @@ dump("rq3", [{"pipeline": r.pipeline, "regime": r.regime, "src": RECIPE[r.src], 
               "slowdown_median": round(float(r.slowdown_median), 3), "recipe_matters": bool(r.recipe_matters)}
              for r in r3.itertuples()])
 
-# run facts
+# run facts. A lost row (not ok) whose (shape, config) was re-timed ok as attempt 3 (D48) is
+# "lost and then recovered"; rows_ok counts the sweep's own rows only (attempts 1-2).
 b = json.load(open(os.path.join(ROOT, "results", "triton_gemm_budget.json")))
-dump("run", [{"recipe": RECIPE.get(x["recipe"] + "-ocp", RECIPE.get(x["recipe"])), "hours": round(x["hours"], 2),
-              "shapes": x["shapes_timed"], "configs_per_shape": x["configs"],
-              "rows_ok": int((raw["recipe"].map(lambda v: RECIPE[v]) == RECIPE.get(x["recipe"] + "-ocp", RECIPE.get(x["recipe"]))).where(raw["status"] == "ok", False).sum()),
-              "rows_lost": int(((raw["recipe"].map(lambda v: RECIPE[v]) == RECIPE.get(x["recipe"] + "-ocp", RECIPE.get(x["recipe"]))) & (raw["status"] != "ok")).sum()),
-              "sm_clock_min": int(raw.loc[raw["recipe"].map(lambda v: RECIPE[v]) == RECIPE.get(x["recipe"] + "-ocp", RECIPE.get(x["recipe"])), "block_clock_min"].min())}
-             for x in b["recipes"]], inp="results/triton_gemm_budget.json and the sweep CSV")
+KEY = ["shape_M", "shape_N", "shape_K", "config"]
+
+
+def run_facts(x):
+    name = RECIPE.get(x["recipe"] + "-ocp", RECIPE.get(x["recipe"]))
+    r = raw[raw["recipe"].map(RECIPE) == name]
+    sweep, retime = r[r["attempt"] < 3], r[(r["attempt"] == 3) & (r["status"] == "ok")]
+    lost = sweep[sweep["status"] != "ok"]
+    recovered = lost.merge(retime[KEY].drop_duplicates(), on=KEY)
+    return {"recipe": name, "hours": round(x["hours"], 2), "shapes": x["shapes_timed"],
+            "configs_per_shape": x["configs"], "rows_ok": int((sweep["status"] == "ok").sum()),
+            "rows_lost": int(len(lost)), "rows_lost_then_recovered": int(len(recovered)),
+            "rows_lost_unrecovered": int(len(lost) - len(recovered)),
+            "sm_clock_min": int(r["block_clock_min"].min())}
+
+
+dump("run", [run_facts(x) for x in b["recipes"]], inp="results/triton_gemm_budget.json and the sweep CSV")

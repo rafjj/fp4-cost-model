@@ -8,3 +8,6 @@ CLAUDE.md
 *.egg-info/
 build/
 dist/
+
+# Private planning notes (not part of the published project)
+notes/

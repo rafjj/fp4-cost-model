@@ -76,6 +76,7 @@ exists, and every change is recorded here.
 | D46 | 2026-12-02 | Cooldown guard stops at the warm-idle plateau (< 1 C drop in 10 s) as well as at T_base + 5 C; records why it stopped and the fan speed | built |
 | D47 | 2026-12-02 | Transfer at small N_cal: GBDT residual stays primary (decides RQ4/RQ5), ridge residual + ridge scratch reported; residuals phase-gated (applied only to test shapes in a phase the calibration covers) | built |
 | D48 | 2026-12-03 | Lost-config re-time: a config that killed the CUDA context on a finished shape is timed again on another night, alone, as attempt 3; the analysis uses it in place of the lost row only (never replaces the shape's attempt) and only if its block passes the clock rule | built |
+| D49 | 2026-12-07 | Driver 595.99.02 -> 595.112.07 (unattended upgrade) accepted: GEMM data stays on 595.99.02, everything after on 595.112.07; a GEMM-only repro panel (D43 rules, own folder) re-timed on the new driver before the quantizer sweeps checks for drift | decided |
 
 ---
 
@@ -2642,6 +2643,40 @@ changes; the analysis of data without attempt-3 rows is unchanged
 
 **Status.** Built; the re-time runs the night of 2026-12-03.
 
+### D49. Driver change mid-study: accept 595.112.07, re-time a GEMM panel
+
+**In short.** On 2026-12-07 at 06:04 unattended-upgrade moved the NVIDIA
+user-space driver from 595.99.02 to 595.112.07 (kernel module rebuilt, not yet
+loaded). NVML then fails ("Driver/library version mismatch") until a reboot.
+All GEMM data (overnight sweep 2026-12-02/03, D48 re-time 2026-12-06) is on
+595.99.02. **User's call: accept 595.112.07** and check the GEMM data
+against it with re-timings, rather than downgrading.
+
+**Rules, fixed now:**
+- After the reboot: `check_env.py` (driver 595.112.07, NVML up, reference
+  checks bit-for-bit) before any timing.
+- Driver re-timing, before the quantizer sweeps, with the D43 panel rule and
+  verdict unchanged, in its own folder so the D43 panel (built later from
+  both families) is untouched:
+  `python scripts/repro_panel.py --dir results/driver_d49 build results/triton_gemm_<gpu>.csv`,
+  then `run` once on 595.112.07, then `compare` (run 0 = the 595.99.02 sweep).
+- Outcome: verdict "ok" -> the GEMM data stands and the quantizer sweeps
+  run on 595.112.07. Verdict "flag" -> stop and report (raw and ratio drift,
+  oracle stability) before any sweep; no re-run of GEMM is decided in advance.
+  Ratio drift decides, as in D43; raw (absolute) drift is reported, since the
+  cost models predict absolute time.
+- Every later run's `*_device.json` records the driver (already written by
+  `device_info`); the write-up states which data is on which driver. The
+  D43 repeats of the GEMM half compare against a 595.99.02 run 0, so they
+  include the driver change; reported as such.
+- To stop a repeat: NVIDIA packages are to be held from unattended upgrades
+  for the rest of data collection (user, needs sudo).
+
+**Allowed as a protocol change:** no gate, clock-rule or repro threshold
+changes; no data is altered or dropped.
+
+**Status.** Decided; runs after the reboot.
+
 ---
 
 ## Steps taken
@@ -2798,11 +2833,19 @@ changes; the analysis of data without attempt-3 rows is unchanged
 - Lost-config re-time (D48): user's call to re-time it on another night;
   anchor configs dropped after the user's critique. Built and tested.
 
+### 2026-12-06/07
+
+- D48 re-time done (2026-12-06): ok on 10 inputs, 10.42 ms, clean clocks
+  (2790 MHz); merged as attempt 3; GEMM gate numbers unchanged.
+- Unattended-upgrade moved the driver to 595.112.07 overnight; NVML down until
+  reboot. User accepts the new driver with a GEMM re-timing check (D49).
+
 ---
 
 ## Open questions
 
-- None at the protocol level as of D48. The Triton GEMM sweep is in
-  (2026-12-03; one config to re-time, D48). Waiting on data: the quantizer sweep, the repro repeats (D43), the
+- None at the protocol level as of D49. The Triton GEMM sweep is in
+  (2026-12-03; lost config re-timed 2026-12-06, D48). Next: reboot onto
+  driver 595.112.07, the D49 GEMM re-timing, then the quantizer sweep. Waiting on data: the repro repeats (D43), the
   CUTLASS/CUDA backends (RQ5, D42).
 

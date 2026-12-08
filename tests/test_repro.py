@@ -66,3 +66,14 @@ def test_compare_keeps_pipelines_apart(sweep):
     mixed = _panel_rows(pd.concat([sweep, clash], ignore_index=True), [p], "run")
     assert len(own) > 0 and len(mixed) == len(own)
     assert np.allclose(sorted(mixed["t"]), sorted(own["t"]))
+
+
+def test_timescale_breakdown_is_descriptive(sweep):
+    """D51: per-decade drift table covers every non-oracle pair once and leaves the verdict alone."""
+    from fp4cost.repro import REPRO_TIME_LABELS
+    panel = build_panel(sweep, gemm_shapes(36))
+    r = compare({"sweep": sweep, "n1": _rerun(sweep, 1.0, 0.10, 1)}, panel)
+    ts, pairs = r["timescale"], r["pairs"]
+    assert set(ts["time_bin"].astype(str)) <= set(REPRO_TIME_LABELS)
+    assert ts["n"].sum() == (pairs["config"] != pairs["oracle"]).sum()
+    assert r["summary"]["verdict"] == "flag" and "timescale" not in r["summary"]

@@ -17,6 +17,8 @@ Comparison, per (family, recipe, shape, config), on every pair of runs:
 Verdict (REPRO_*): day-to-day is "ok" if the median ratio drift <= REPRO_NOISE_FACTOR x the median
 within-run disagreement and the p90 ratio drift <= REPRO_P90_MAX (half the 5% regret threshold,
 so a change of day alone rarely moves a config across "within 5%").
+Time-scale breakdown (D51, descriptive only, never changes the verdict): the same drifts per
+REPRO_TIME_BINS decade of the config's run-0 (first run) median time, per run pair.
 """
 
 from __future__ import annotations
@@ -34,6 +36,8 @@ from .shapes import quick_shapes
 REPRO_QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 REPRO_NOISE_FACTOR = 2.0
 REPRO_P90_MAX = 0.025
+REPRO_TIME_BINS = (0.0, 10.0, 100.0, 1000.0, math.inf)    # us; D51, fixed decades
+REPRO_TIME_LABELS = ("<10us", "10-100us", "0.1-1ms", ">=1ms")
 SHAPE_COLS = ["shape_M", "shape_N", "shape_K"]
 
 
@@ -135,7 +139,7 @@ def compare(runs: dict[str, pd.DataFrame], panel: list[dict]) -> dict:
     med_within = float(within.median()) if len(within) else math.nan
     ok = bool(med_ratio <= REPRO_NOISE_FACTOR * med_within and p90_ratio <= REPRO_P90_MAX) \
         if not (math.isnan(med_ratio) or math.isnan(med_within)) else False
-    return {"rows": d, "pairs": pairs, "stability": stab,
+    return {"rows": d, "pairs": pairs, "stability": stab, "timescale": _timescale(d, pairs, names[0]),
             "summary": {"runs": names, "n_pairs": int(len(pairs)),
                         "raw_drift_median": float(pairs["raw"].median()) if len(pairs) else math.nan,
                         "raw_drift_p90": float(pairs["raw"].quantile(0.9)) if len(pairs) else math.nan,
@@ -144,3 +148,27 @@ def compare(runs: dict[str, pd.DataFrame], panel: list[dict]) -> dict:
                         "oracle_changed_share": float((stab["fastest"] != stab["oracle"]).mean()),
                         "oracle_regret_max": float(stab["oracle_regret"].max()),
                         "verdict": "ok" if ok else "flag"}}
+
+
+def _timescale(d: pd.DataFrame, pairs: pd.DataFrame, run0: str) -> pd.DataFrame:
+    """D51: ratio/raw drift (non-oracle configs, as the verdict) and within-run disagreement per
+    decade of the config's run-0 median time, per run pair. Descriptive only."""
+    key = ["family", "recipe", "pipeline", "shape", "config"]
+    cols = ["pair", "time_bin", "n", "ratio_median", "ratio_p90", "raw_median", "raw_p90", "within_median"]
+    if not len(pairs):
+        return pd.DataFrame(columns=cols)
+    t0 = d[d["run"] == run0].set_index(key)["t"]
+    cut = lambda t: pd.cut(t, list(REPRO_TIME_BINS), labels=list(REPRO_TIME_LABELS), right=False)
+    p = pairs[pairs["config"] != pairs["oracle"]].join(t0.rename("t0"), on=key)
+    p["time_bin"] = cut(p["t0"])
+    w = d[(d["config"] != d["oracle"])].join(t0.rename("t0"), on=key)
+    w["within"] = np.abs(np.log(w["ratio_a"] / w["ratio_b"])) / math.sqrt(2)
+    w["time_bin"] = cut(w["t0"])
+    wm = w.dropna(subset=["within"]).groupby("time_bin", observed=True)["within"].median()
+    out = []
+    for (pair, b), g in p.groupby(["pair", "time_bin"], observed=True):
+        out.append({"pair": pair, "time_bin": b, "n": len(g),
+                    "ratio_median": g["ratio"].median(), "ratio_p90": g["ratio"].quantile(0.9),
+                    "raw_median": g["raw"].median(), "raw_p90": g["raw"].quantile(0.9),
+                    "within_median": wm.get(b, math.nan)})
+    return pd.DataFrame(out, columns=cols)

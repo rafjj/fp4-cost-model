@@ -2705,6 +2705,31 @@ GEMM timings. No threshold changed; no data altered or dropped.
 
 **Status.** Decided (user, 2026-12-07); quantizer sweeps started.
 
+### D51. D43 repro run 1 flags; drift broken down by kernel time scale
+
+**In short.** Repro run 1 (`results/repro/run_20261207_2309_*`, 2026-12-07
+23:09, 249/249 configs ok, lowest SM clock 2730 MHz) flags against the sweep:
+ratio drift median 0.67% (limit 2 x within-run 0.27% = 0.54%) and p90 5.8%
+(limit 2.5%). Oracle changed in 1 of 36 blocks (quant mxfp4-rn-ocp row,
+1x4096: regret 7.4%). The user's call: keep the verdict and thresholds as they
+are and add a descriptive breakdown of the drift by kernel time scale.
+
+**Breakdown** (`fp4cost/repro.py`, `REPRO_TIME_BINS`): non-oracle pairs binned
+by the config's run-0 median time in fixed decades (<10 us, 10-100 us,
+0.1-1 ms, >=1 ms), per run pair: n, ratio and raw drift median/p90, within-run
+median. Printed by `repro_panel.py compare`, saved to
+`results/repro/compare_timescale.csv`. It never enters the verdict. The bins are
+decades, not fitted to run 1's data.
+
+**Run 1 by time scale** (ratio drift median / p90; within-run median):
+<10 us 5.1% / 15.5% (2.8%), n 42; 10-100 us 0.9% / 3.3% (0.39%), n 77;
+0.1-1 ms 0.24% / 0.80% (0.17%), n 53; >=1 ms 0.51% / 1.29% (0.07%), n 41.
+The flag comes from the us-scale kernels (decode-size quantizers), where
+within-run noise is also highest; from 0.1 ms up the p90 is under 1.3%. The D43
+smoke test predicted this.
+
+**Status.** Decided (user, 2026-12-08). Runs 2-3 go ahead under D43 unchanged.
+
 ---
 
 ## Steps taken
@@ -2881,6 +2906,8 @@ GEMM timings. No threshold changed; no data altered or dropped.
 - D43 panel built from the three sweeps: `results/repro/panel.json`, 36 blocks
   (3 families x 2 recipes x row/swz x 3 shapes), 249 configs; fixed from now on.
   The GEMM half compares against a 595.99.02 run 0 (D49).
+- D43 repro run 1 (23:09): all ok; verdict flag, driven by <10 us kernels;
+  time-scale breakdown added, descriptive only (D51).
 
 ---
 
@@ -2889,6 +2916,6 @@ GEMM timings. No threshold changed; no data altered or dropped.
 - None at the protocol level as of D49. The Triton GEMM sweep is in
   (2026-12-03; lost config re-timed 2026-12-06, D48). D49 GEMM
   re-timing done (D50: accepted); quantizer sweeps done, gate fails in all
-  families; D43 panel built, repeats pending. Waiting on data: the repro repeats (D43), the
+  families; D43 panel built, run 1 flagged (D51), runs 2-3 pending. Waiting on data: the repro repeats (D43), the
   CUTLASS/CUDA backends (RQ5, D42).
 

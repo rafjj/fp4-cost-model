@@ -84,16 +84,19 @@ def compare():
     from fp4cost.repro import compare as cmp, load_panel
     panel = load_panel(PANEL)
     sweeps = sorted({p["sweep_csv"] for p in panel})
-    runs = {"sweep": pd.concat([pd.read_csv(s) for s in sweeps], ignore_index=True)}
+    runs = {"sweep": pd.concat([pd.read_csv(s, low_memory=False) for s in sweeps], ignore_index=True)}
     by_stamp = {}
     for path in sorted(glob.glob(os.path.join(DIR, "run_*_*.csv"))):
         stamp = "_".join(os.path.basename(path).removesuffix(".csv").split("_")[1:3])
-        by_stamp.setdefault(f"run_{stamp}", []).append(pd.read_csv(path))
+        by_stamp.setdefault(f"run_{stamp}", []).append(pd.read_csv(path, low_memory=False))
     for name, parts in by_stamp.items():
         runs[name] = pd.concat(parts, ignore_index=True)
     r = cmp(runs, panel)
     print(json.dumps(r["summary"], indent=2))
     print(r["stability"].to_string(index=False))
+    print("\ndrift by kernel time scale (D51, run-0 time of the config; descriptive, not the verdict):")
+    print(r["timescale"].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    r["timescale"].to_csv(os.path.join(DIR, "compare_timescale.csv"), index=False)
     r["pairs"].to_csv(os.path.join(DIR, "compare_pairs.csv"), index=False)
     with open(os.path.join(DIR, "compare_summary.json"), "w") as f:
         json.dump(r["summary"], f, indent=2)

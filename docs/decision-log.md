@@ -2917,6 +2917,16 @@ smoke test predicted this.
   Oracle changed in 3 more blocks (regret <=2.5%: quant nvfp4 1x4096 row/swz,
   had_quant mxfp4 swz 512x4096).
 
+### 2026-12-09
+
+- D43 repro run 3 (09:27, morning, about an hour after run 2's slot): 249/249
+  ok, lowest SM clock 2707 MHz. Verdict over all 3 runs: flag (ratio drift
+  median 0.67%, p90 6.7%; within-run median 0.29%). Same pattern: <10 us
+  p90 9-17%, 10-100 us 2.7-5.4%, >=0.1 ms <=1.5%. Oracle changed in 5/72
+  block-runs; max regret 10.7%, only on quant mxfp4 1x4096 (row 10.0%, swz
+  10.7%, ~2 us kernels); otherwise <=2.5%. All GEMM blocks stable. Thresholds
+  unchanged. Panel complete.
+
 ---
 
 ## Open questions
@@ -2924,6 +2934,6 @@ smoke test predicted this.
 - None at the protocol level as of D49. The Triton GEMM sweep is in
   (2026-12-03; lost config re-timed 2026-12-06, D48). D49 GEMM
   re-timing done (D50: accepted); quantizer sweeps done, gate fails in all
-  families; D43 panel built, runs 1-2 flagged (D51), run 3 pending. Waiting on data: the repro repeats (D43), the
+  families; D43 panel built, runs 1-3 all flag on us-scale kernels (D51), panel complete. Waiting on data: the
   CUTLASS/CUDA backends (RQ5, D42).
 

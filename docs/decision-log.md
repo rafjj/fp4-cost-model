@@ -2919,13 +2919,17 @@ smoke test predicted this.
 
 ### 2026-12-09
 
-- D43 repro run 3 (09:27, morning, about an hour after run 2's slot): 249/249
-  ok, lowest SM clock 2707 MHz. Verdict over all 3 runs: flag (ratio drift
-  median 0.67%, p90 6.7%; within-run median 0.29%). Same pattern: <10 us
-  p90 9-17%, 10-100 us 2.7-5.4%, >=0.1 ms <=1.5%. Oracle changed in 5/72
-  block-runs; max regret 10.7%, only on quant mxfp4 1x4096 (row 10.0%, swz
-  10.7%, ~2 us kernels); otherwise <=2.5%. All GEMM blocks stable. Thresholds
-  unchanged. Panel complete.
+- D43 repro run 3 (17:34, afternoon): 249/249 ok, lowest SM clock 2707 MHz.
+  Verdict over runs 1-3 (23:09, 08:36, 17:34): flag (ratio drift median
+  0.64%, p90 6.3%; within-run median 0.28%). Same pattern: <10 us p90
+  11-20%, 10-100 us 3-6%, >=0.1 ms <=1.2%. Oracle changed in 6.9% of
+  block-runs; all GEMM blocks stable; max regret 14.0% on quant mxfp4 swz
+  1x4096 (~2 us kernels), others <=7.4%. Thresholds unchanged. Panel complete.
+- A run at 09:27 the same morning was dropped from the panel (user's call):
+  too close to run 2's slot for D43's "different hours". Kept in
+  results/archive/repro_run_20261209_0927_morning_dropped/ (249/249 ok).
+  Descriptive only, 4 runs: flag, median 0.62%, p90 6.5%, oracle changed
+  8.3%, max regret 14.0% (results/logs/repro_compare_4runs_descriptive_2026-12-09.log).
 
 ---
 
